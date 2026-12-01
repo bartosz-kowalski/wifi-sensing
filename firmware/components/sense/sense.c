@@ -118,6 +118,9 @@ static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static esp_timer_handle_t s_timer;
 
+/* false = don't broadcast (set by sense_set_running). */
+static volatile bool s_running;
+
 /* ------------------------------------------------------------------------ */
 /* Helpers                                                                  */
 /* ------------------------------------------------------------------------ */
@@ -159,6 +162,11 @@ static void report_path(uint32_t round, uint8_t tx_role, uint8_t rx_role,
 
 static void send_broadcast(void)
 {
+    if (!s_running)
+    {
+        return;
+    }
+
     /* Static: 244 bytes, keep it off the esp_timer task's stack.
      * Only the esp_timer task calls this function. */
     static sense_packet_t packet;
@@ -196,6 +204,12 @@ static void send_broadcast(void)
         ESP_LOGI(TAG, "round %lu, frames without CSI so far: %lu",
                  (unsigned long)packet.round, (unsigned long)s_csi_missing);
     }
+}
+
+/* Time between two HOST broadcasts. */
+static uint64_t round_period_us(void)
+{
+    return (uint64_t)SENSE_NUM_DEVICES * s_cfg.slot_ms * 1000;
 }
 
 /* esp_timer callback: our slot has come. */
@@ -259,7 +273,7 @@ static void espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data,
 
     /* 1. A node that hears the HOST: take over the round number and start
      *    the timer for our own slot. Done first to keep the timing tight. */
-    if (me != SENSE_ROLE_HOST && tx == SENSE_ROLE_HOST)
+    if (me != SENSE_ROLE_HOST && tx == SENSE_ROLE_HOST && s_running)
     {
         taskENTER_CRITICAL(&s_lock);
         s_round = packet.round;
@@ -382,6 +396,7 @@ esp_err_t sense_start(const sense_config_t *cfg)
     }
 
     s_cfg = *cfg;
+    s_running = cfg->start_running;
     s_round = 0;
     s_capture_next = 0;
     memset(s_captures, 0, sizeof(s_captures));
@@ -400,16 +415,60 @@ esp_err_t sense_start(const sense_config_t *cfg)
     ESP_ERROR_CHECK(esp_timer_create(&timer_args, &s_timer));
 
     /* The HOST starts every round; nodes wait for the HOST's broadcast. */
-    if (s_cfg.role == SENSE_ROLE_HOST)
+    if (s_cfg.role == SENSE_ROLE_HOST && s_running)
     {
-        uint64_t round_us = (uint64_t)SENSE_NUM_DEVICES * s_cfg.slot_ms * 1000;
-        ESP_ERROR_CHECK(esp_timer_start_periodic(s_timer, round_us));
+        ESP_ERROR_CHECK(esp_timer_start_periodic(s_timer, round_period_us()));
     }
 
-    ESP_LOGI(TAG, "role %d (" MACSTR "), slot %lu ms, round %lu ms",
+    ESP_LOGI(TAG, "role %d (" MACSTR "), slot %lu ms, round %lu ms, %s",
              s_cfg.role, MAC2STR(s_mac),
              (unsigned long)s_cfg.slot_ms,
-             (unsigned long)(SENSE_NUM_DEVICES * s_cfg.slot_ms));
+             (unsigned long)(SENSE_NUM_DEVICES * s_cfg.slot_ms),
+             s_running ? "running" : "stopped (waiting for start)");
 
     return ESP_OK;
+}
+
+esp_err_t sense_set_running(bool running)
+{
+    if (s_timer == NULL)
+    {
+        return ESP_ERR_INVALID_STATE;   /* sense_start() not called yet */
+    }
+    if (running == s_running)
+    {
+        return ESP_OK;                  /* Already in that state */
+    }
+
+    s_running = running;
+
+    if (s_cfg.role == SENSE_ROLE_HOST)
+    {
+        if (running)
+        {
+            return esp_timer_start_periodic(s_timer, round_period_us());
+        }
+        return esp_timer_stop(s_timer);
+    }
+
+    /* Node: cancel a slot that is already scheduled. When running again,
+     * the next HOST broadcast schedules the slot. */
+    if (!running)
+    {
+        esp_timer_stop(s_timer);        /* Error if not scheduled: fine */
+    }
+    return ESP_OK;
+}
+
+bool sense_is_running(void)
+{
+    return s_running;
+}
+
+uint32_t sense_get_round(void)
+{
+    taskENTER_CRITICAL(&s_lock);
+    uint32_t round = s_round;
+    taskEXIT_CRITICAL(&s_lock);
+    return round;
 }

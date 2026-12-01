@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -23,11 +24,51 @@
 
 static const char *TAG = "main";
 
+#if REPORT_ENABLE
+/*
+ * Serial commands:
+ *   start   start broadcasting (on the HOST: start the rounds)
+ *   stop    stop broadcasting  (on the HOST: stops the whole network)
+ *   status  print STATUS,running=<0|1>,round=<n>,dropped=<n>
+ *   help    print the command list
+ */
+static bool handle_command(const char *command)
+{
+    if (strcmp(command, "start") == 0)
+    {
+        return sense_set_running(true) == ESP_OK;
+    }
+
+    if (strcmp(command, "stop") == 0)
+    {
+        return sense_set_running(false) == ESP_OK;
+    }
+
+    if (strcmp(command, "status") == 0)
+    {
+        printf("STATUS,running=%d,round=%lu,dropped=%lu\n",
+               sense_is_running() ? 1 : 0,
+               (unsigned long)sense_get_round(),
+               (unsigned long)report_get_dropped());
+        return true;
+    }
+
+    if (strcmp(command, "help") == 0)
+    {
+        printf("HELP,commands: start stop status help\n");
+        return true;
+    }
+
+    return false;   /* Unknown command */
+}
+#endif
+
 void app_main(void)
 {
     sense_config_t sense_cfg = {
         .slot_ms = SENSE_SLOT_MS,
         .path_cb = NULL,
+        .start_running = SENSE_AUTOSTART,
     };
 
 #if REPORT_ENABLE
@@ -67,8 +108,18 @@ void app_main(void)
     sense_cfg.role = (NODE_ID == 1) ? SENSE_ROLE_NODE_1 : SENSE_ROLE_NODE_2;
     sense_cfg.wifi_if = WIFI_IF_STA;
     sense_cfg.ip = node_cfg.ip;
+
+    /* Nodes are always ready: they only send after hearing the HOST, so
+     * the HOST's start/stop controls them. */
+    sense_cfg.start_running = true;
 #endif
 
     ESP_ERROR_CHECK(sense_start(&sense_cfg));
+
+#if REPORT_ENABLE
+    /* After sense_start(): commands need a running sense component. */
+    report_set_command_handler(handle_command);
+#endif
+
     ESP_LOGI(TAG, "running");
 }

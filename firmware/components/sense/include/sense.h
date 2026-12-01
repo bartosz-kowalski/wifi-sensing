@@ -1,6 +1,7 @@
 #ifndef SENSE_H
 #define SENSE_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "esp_err.h"
@@ -59,9 +60,25 @@ typedef struct sense_config
     wifi_interface_t wifi_if;    /* WIFI_IF_AP on the host, WIFI_IF_STA on nodes */
     uint32_t ip;                 /* This device's IPv4 address (sent in packets) */
     sense_path_cb_t path_cb;     /* NULL if this device doesn't report      */
+    bool start_running;          /* Start broadcasting right away, or wait
+                                    for sense_set_running(true)             */
 } sense_config_t;
 
 /* Call after Wi-Fi is started (host) or connected (node). */
 esp_err_t sense_start(const sense_config_t *cfg);
+
+/*
+ * Starts or stops broadcasting.
+ *   HOST:  starts/stops the rounds. Nodes only send after hearing the HOST,
+ *          so stopping the HOST stops the whole network.
+ *   NODE:  only this node stops sending; it still measures and reports.
+ * Receiving and CSI measurement keep running either way.
+ */
+esp_err_t sense_set_running(bool running);
+
+bool sense_is_running(void);
+
+/* Current round number (counted by the HOST). */
+uint32_t sense_get_round(void);
 
 #endif

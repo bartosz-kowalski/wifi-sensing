@@ -7,8 +7,12 @@
  * The UART driver is installed so writes block (the task sleeps) when the
  * TX buffer is full, instead of busy-waiting on the hardware FIFO and
  * starving the idle task (task watchdog).
+ *
+ * command_task() reads typed characters from the same UART, collects them
+ * into a line and passes the finished line to the command handler.
  */
 
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -28,11 +32,26 @@ static const char *TAG = "report";
 /* Paths waiting to be printed. One round produces 6. */
 #define REPORT_QUEUE_LEN    (48)
 
-/* UART driver TX ring buffer. */
+/* UART driver buffers. */
 #define REPORT_UART_TX_BUF  (8192)
+#define REPORT_UART_RX_BUF  (256)
+
+/* Longest command line; longer input is cut. */
+#define COMMAND_MAX_LEN     (32)
 
 static QueueHandle_t s_queue;
 static volatile uint32_t s_dropped;
+static volatile report_command_cb_t s_command_handler;
+
+void report_set_command_handler(report_command_cb_t handler)
+{
+    s_command_handler = handler;
+}
+
+uint32_t report_get_dropped(void)
+{
+    return s_dropped;
+}
 
 void report_path(const sense_path_t *path)
 {
@@ -88,6 +107,64 @@ static void print_task(void *arg)
     }
 }
 
+/* Handles one finished command line. */
+static void run_command(const char *command)
+{
+    report_command_cb_t handler = s_command_handler;
+    bool ok = false;
+
+    if (handler != NULL)
+    {
+        ok = handler(command);
+    }
+
+    printf("%s,%s\n", ok ? "CMD_OK" : "CMD_ERR", command);
+}
+
+/* Reads characters from the UART and collects them into lines.
+ * Enter (CR, LF or both) ends a line. Empty lines are ignored. */
+static void command_task(void *arg)
+{
+    static char line[COMMAND_MAX_LEN + 1];
+    int len = 0;
+
+    while (1)
+    {
+        uint8_t c;
+        int n = uart_read_bytes(CONFIG_ESP_CONSOLE_UART_NUM, &c, 1, portMAX_DELAY);
+        if (n <= 0)
+        {
+            continue;
+        }
+
+        if (c == '\r' || c == '\n')
+        {
+            /* Remove trailing spaces */
+            while (len > 0 && line[len - 1] == ' ')
+            {
+                len--;
+            }
+
+            if (len > 0)
+            {
+                line[len] = '\0';
+                run_command(line);
+                len = 0;
+            }
+        }
+        else if (c == ' ' && len == 0)
+        {
+            /* Skip leading spaces */
+        }
+        else if (len < COMMAND_MAX_LEN)
+        {
+            line[len] = (char)tolower(c);
+            len++;
+        }
+        /* else: line too long, extra characters are dropped */
+    }
+}
+
 esp_err_t report_init(void)
 {
     s_queue = xQueueCreate(REPORT_QUEUE_LEN, sizeof(sense_path_t));
@@ -97,10 +174,14 @@ esp_err_t report_init(void)
     }
 
     /* Console output through the interrupt-driven UART driver. */
-    ESP_ERROR_CHECK(uart_driver_install(CONFIG_ESP_CONSOLE_UART_NUM, 256, REPORT_UART_TX_BUF, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_driver_install(CONFIG_ESP_CONSOLE_UART_NUM, REPORT_UART_RX_BUF, REPORT_UART_TX_BUF, 0, NULL, 0));
     uart_vfs_dev_use_driver(CONFIG_ESP_CONSOLE_UART_NUM);
 
     xTaskCreate(print_task, "report", 4096, NULL, 4, NULL);
+
+    /* Higher priority than printing, so commands are handled at once even
+     * while the UART is busy with CSI lines. */
+    xTaskCreate(command_task, "report_cmd", 3072, NULL, 5, NULL);
 
     ESP_LOGI(TAG, "reporting CSI on UART%d", CONFIG_ESP_CONSOLE_UART_NUM);
 

@@ -43,6 +43,13 @@
  * NODE_2 at 2 x offset. One round takes 3 x offset. */
 #define SENSE_SLOT_MS   (15)
 
+/* HOST only: 1 = start the rounds right after boot,
+ *            0 = wait for the "start" command on the serial port
+ *                (needs REPORT_ENABLE).
+ * Nodes ignore this: they always answer the host, so the host's
+ * start/stop controls the whole network. */
+#define SENSE_AUTOSTART (0)
+
 /* ======================================================================== */
 /* Checks                                                                   */
 /* ======================================================================== */
