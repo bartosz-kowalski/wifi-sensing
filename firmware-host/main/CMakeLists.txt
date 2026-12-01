@@ -1,9 +1,0 @@
-idf_component_register(
-    SRCS 
-        "main.c"
-    REQUIRES
-        log
-        host
-    INCLUDE_DIRS 
-        "."
-)
