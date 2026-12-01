@@ -4,5 +4,5 @@ idf_component_register(
     INCLUDE_DIRS
         "include"
     REQUIRES
-        freertos esp_wifi esp_netif esp_event nvs_flash lwip log
+        freertos esp_wifi esp_netif esp_event nvs_flash lwip log esp_driver_uart vfs
 )

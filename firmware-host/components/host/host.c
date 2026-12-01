@@ -29,6 +29,8 @@
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 #include "ping/ping_sock.h"
+#include "driver/uart.h"
+#include "driver/uart_vfs.h"
 
 #include "host.h"
 
@@ -36,11 +38,11 @@ static const char *TAG = "host";
 
 /* Largest CSI buffer on the ESP32: LLTF (128 bytes) + HT-LTF at 40 MHz
  * (256 bytes). STBC frames could be longer; those are cut to this size. */
-#define CSI_MAX_LEN 384
+#define CSI_MAX_LEN (384)
 
 /* How many CSI packets can wait for printing. When the serial port is too
  * slow, the queue fills up and new packets are dropped (and counted). */
-#define CSI_QUEUE_LEN 32
+#define CSI_QUEUE_LEN (32)
 
 /* One CSI measurement, copied out of the Wi-Fi driver. */
 typedef struct csi_packet
@@ -382,6 +384,9 @@ esp_err_t host_init(host_config_t *cfg)
      * (CONFIG_ESP_WIFI_CSI_ENABLED), otherwise esp_wifi_set_csi() fails. */
     wifi_init_config_t wifi_init_cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&wifi_init_cfg));
+    
+    uart_driver_install(CONFIG_ESP_CONSOLE_UART_NUM, 256, 8192, 0, NULL, 0);
+    uart_vfs_dev_use_driver(CONFIG_ESP_CONSOLE_UART_NUM);   
 
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED, event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STADISCONNECTED, event_handler, NULL));

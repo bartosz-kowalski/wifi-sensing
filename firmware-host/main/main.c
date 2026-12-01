@@ -25,6 +25,4 @@ void app_main(void)
     {
         ESP_LOGE(TAG, "host_init failed: %s", esp_err_to_name(err));
     }
-
-    /* Everything else runs in the Wi-Fi, ping and CSI print tasks. */
 }

@@ -12,6 +12,6 @@
 
 /* Sampling: one ping per client every HOST_PING_INTERVAL_MS.
  * 10 ms = 100 CSI packets per second per client. */
-#define HOST_PING_INTERVAL_MS   10
+#define HOST_PING_INTERVAL_MS   20
 
 #endif

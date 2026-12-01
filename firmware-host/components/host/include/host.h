@@ -10,7 +10,7 @@
 /* Upper limit for the client table. The ESP32 soft-AP supports up to 10
  * stations, but every client adds 100 CSI lines/s to the serial output,
  * so keep this small. */
-#define HOST_MAX_CLIENTS_LIMIT 4
+#define HOST_MAX_CLIENTS_LIMIT (4)
 
 typedef struct host_config
 {
