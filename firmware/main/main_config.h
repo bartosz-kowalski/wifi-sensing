@@ -6,15 +6,15 @@
 /* ======================================================================== */
 
 /* Enable exactly one of HOST / NODE. */
-#define HOST_ENABLE     (0)     /* Access point, starts every round         */
-#define NODE_ENABLE     (1)     /* Station, connects to the host            */
+#define HOST_ENABLE     (1)     /* Access point, starts every round         */
+#define NODE_ENABLE     (0)     /* Station, connects to the host            */
 
 /* Which node this is (only used when NODE_ENABLE = 1): 1 or 2. */
 #define NODE_ID         (2)
 
 /* Print CSI of all 6 paths on the USB serial port. Usually only the host,
  * but it works on any device (every device hears all three broadcasts). */
-#define REPORT_ENABLE   (0)
+#define REPORT_ENABLE   (1)
 
 /* ======================================================================== */
 /* Network                                                                  */
@@ -51,11 +51,30 @@
 #define SENSE_AUTOSTART (0)
 
 /* ======================================================================== */
+/* Probe request sniffer                                                    */
+/* ======================================================================== */
+
+/* Capture probe requests from phones/laptops and print them as PROBE lines.
+ * Needs REPORT_ENABLE (output and start_sniff/stop_sniff commands). */
+#define SNIFF_ENABLE    (1)
+
+/* 1 = sniff right after boot, 0 = wait for the "start_sniff" command. */
+#define SNIFF_AUTOSTART (0)
+
+/* Ignore weaker probe requests (dBm). -100 = keep everything; filter in
+ * Python instead, or raise this if the serial port gets too busy. */
+#define SNIFF_MIN_RSSI  (-100)
+
+/* ======================================================================== */
 /* Checks                                                                   */
 /* ======================================================================== */
 
 #if (HOST_ENABLE + NODE_ENABLE) != 1
 #error "Enable exactly one of HOST_ENABLE / NODE_ENABLE"
+#endif
+
+#if SNIFF_ENABLE && !REPORT_ENABLE
+#error "SNIFF_ENABLE needs REPORT_ENABLE"
 #endif
 
 #if NODE_ENABLE && (NODE_ID != 1) && (NODE_ID != 2)

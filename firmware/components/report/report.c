@@ -10,6 +10,9 @@
  *
  * command_task() reads typed characters from the same UART, collects them
  * into a line and passes the finished line to the command handler.
+ *
+ * report_probe() / probe_print_task() do the same as the CSI pair for
+ * probe requests from the sniff component.
  */
 
 #include <ctype.h>
@@ -33,6 +36,10 @@ static const char *TAG = "report";
 /* Paths waiting to be printed. One round produces 6. */
 #define REPORT_QUEUE_LEN    (48)
 
+/* Probe requests waiting to be printed. They come in bursts when a phone
+ * scans, and each line is up to ~800 characters. */
+#define PROBE_QUEUE_LEN     (16)
+
 /* UART driver buffers. */
 #define REPORT_UART_TX_BUF  (8192)
 #define REPORT_UART_RX_BUF  (256)
@@ -44,6 +51,9 @@ static QueueHandle_t s_queue;
 static volatile uint32_t s_dropped;
 static volatile report_command_cb_t s_command_handler;
 
+static QueueHandle_t s_probe_queue;
+static volatile uint32_t s_probe_dropped;
+
 void report_set_command_handler(report_command_cb_t handler)
 {
     s_command_handler = handler;
@@ -52,6 +62,47 @@ void report_set_command_handler(report_command_cb_t handler)
 uint32_t report_get_dropped(void)
 {
     return s_dropped;
+}
+
+uint32_t report_get_probe_dropped(void)
+{
+    return s_probe_dropped;
+}
+
+void report_probe(const sniff_probe_t *probe)
+{
+    if (s_probe_queue == NULL || probe == NULL)
+    {
+        return;
+    }
+
+    if (xQueueSend(s_probe_queue, probe, 0) != pdTRUE)
+    {
+        s_probe_dropped++;
+    }
+}
+
+/* Prints one line per probe request: PROBE,<rssi>,<frame as hex> */
+static void probe_print_task(void *arg)
+{
+    /* Static: big buffers, kept off the task stack. One task only. */
+    static sniff_probe_t probe;
+    static char line[SNIFF_MAX_LEN * 2 + 32];
+
+    while (1)
+    {
+        xQueueReceive(s_probe_queue, &probe, portMAX_DELAY);
+
+        int pos = snprintf(line, sizeof(line), "PROBE,%d,", probe.rssi);
+        for (int i = 0; i < probe.len; i++)
+        {
+            pos += snprintf(line + pos, sizeof(line) - pos, "%02x", probe.frame[i]);
+        }
+        line[pos] = '\n';
+        pos++;
+
+        fwrite(line, 1, pos, stdout);
+    }
 }
 
 void report_path(const sense_path_t *path)
@@ -169,7 +220,8 @@ static void command_task(void *arg)
 esp_err_t report_init(void)
 {
     s_queue = xQueueCreate(REPORT_QUEUE_LEN, sizeof(sense_path_t));
-    if (s_queue == NULL)
+    s_probe_queue = xQueueCreate(PROBE_QUEUE_LEN, sizeof(sniff_probe_t));
+    if (s_queue == NULL || s_probe_queue == NULL)
     {
         return ESP_ERR_NO_MEM;
     }
@@ -179,6 +231,7 @@ esp_err_t report_init(void)
     uart_vfs_dev_use_driver(CONFIG_ESP_CONSOLE_UART_NUM);
 
     xTaskCreate(print_task, "report", 4096, NULL, 4, NULL);
+    xTaskCreate(probe_print_task, "report_probe", 3072, NULL, 3, NULL);
 
     /* Higher priority than printing, so commands are handled at once even
      * while the UART is busy with CSI lines. */

@@ -23,41 +23,68 @@
 #include "report.h"
 #endif
 
+#if SNIFF_ENABLE
+#include "sniff.h"
+#endif
+
 static const char *TAG = "main";
 
 #if REPORT_ENABLE
 /*
  * Serial commands:
- *   start   start broadcasting (on the HOST: start the rounds)
- *   stop    stop broadcasting  (on the HOST: stops the whole network)
- *   status  print STATUS,running=<0|1>,round=<n>,time_us=<n>,dropped=<n>
- *   help    print the command list
+ *   start_sense  start broadcasting (on the HOST: start the rounds)
+ *   stop_sense   stop broadcasting  (on the HOST: stops the whole network)
+ *   start, stop  same as start_sense / stop_sense (used by rejestrator_espnow.py)
+ *   start_sniff  start capturing probe requests (PROBE lines)
+ *   stop_sniff   stop capturing probe requests
+ *   status       print STATUS,running=<0|1>,round=<n>,time_us=<n>,dropped=<n>,
+ *                sniff=<0|1>,probes=<n>,probes_dropped=<n>
+ *   help         print the command list
  */
 static bool handle_command(const char *command)
 {
-    if (strcmp(command, "start") == 0)
+    if (strcmp(command, "start_sense") == 0 || strcmp(command, "start") == 0)
     {
         return sense_set_running(true) == ESP_OK;
     }
 
-    if (strcmp(command, "stop") == 0)
+    if (strcmp(command, "stop_sense") == 0 || strcmp(command, "stop") == 0)
     {
         return sense_set_running(false) == ESP_OK;
     }
 
+#if SNIFF_ENABLE
+    if (strcmp(command, "start_sniff") == 0)
+    {
+        return sniff_set_running(true) == ESP_OK;
+    }
+
+    if (strcmp(command, "stop_sniff") == 0)
+    {
+        return sniff_set_running(false) == ESP_OK;
+    }
+#endif
+
     if (strcmp(command, "status") == 0)
     {
-        printf("STATUS,running=%d,round=%lu,time_us=%" PRId64 ",dropped=%lu\n",
+        printf("STATUS,running=%d,round=%lu,time_us=%" PRId64 ",dropped=%lu",
                sense_is_running() ? 1 : 0,
                (unsigned long)sense_get_round(),
                sense_get_time_us(),
                (unsigned long)report_get_dropped());
+#if SNIFF_ENABLE
+        printf(",sniff=%d,probes=%lu,probes_dropped=%lu",
+               sniff_is_running() ? 1 : 0,
+               (unsigned long)sniff_get_count(),
+               (unsigned long)report_get_probe_dropped());
+#endif
+        printf("\n");
         return true;
     }
 
     if (strcmp(command, "help") == 0)
     {
-        printf("HELP,commands: start stop status help\n");
+        printf("HELP,commands: start_sense stop_sense start_sniff stop_sniff status help\n");
         return true;
     }
 
@@ -117,6 +144,16 @@ void app_main(void)
 #endif
 
     ESP_ERROR_CHECK(sense_start(&sense_cfg));
+
+#if SNIFF_ENABLE
+    /* After Wi-Fi is up (host_init / node_init). */
+    sniff_config_t sniff_cfg = {
+        .min_rssi = SNIFF_MIN_RSSI,
+        .start_running = SNIFF_AUTOSTART,
+        .probe_cb = report_probe,
+    };
+    ESP_ERROR_CHECK(sniff_start(&sniff_cfg));
+#endif
 
 #if REPORT_ENABLE
     /* After sense_start(): commands need a running sense component. */

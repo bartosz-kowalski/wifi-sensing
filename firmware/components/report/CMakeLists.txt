@@ -4,5 +4,5 @@ idf_component_register(
     INCLUDE_DIRS
         "include"
     REQUIRES
-        freertos log sense esp_driver_uart vfs
+        freertos log sense esp_driver_uart vfs sniff
 )
