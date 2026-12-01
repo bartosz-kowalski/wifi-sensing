@@ -1,1 +1,1 @@
-# wifi-sensing
+# BEST Coding Marathon 2026 -- Wi-Fi Sensing
