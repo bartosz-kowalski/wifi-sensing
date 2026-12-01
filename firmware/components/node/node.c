@@ -17,23 +17,23 @@ static void event_handler(void* arg, esp_event_base_t event_base, int32_t event_
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         if (node_retry_number
-         < EXAMPLE_ESP_MAXIMUM_RETRY) {
+         < NODE_MAXIMUM_RETRY) {
             esp_wifi_connect();
             node_retry_number++;
-            ESP_LOGI(NODE_NODE_TAG, "retry to connect to the AP");
+            ESP_LOGI(NODE_TAG, "retry to connect to the AP");
         } else {
             xEventGroupSetBits(s_wifi_event_group, NODE_WIFI_FAIL_BIT);
         }
-        ESP_LOGI(NODE_NODE_TAG,"connect to the AP fail");
+        ESP_LOGI(NODE_TAG,"connect to the AP fail");
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
-        ESP_LOGI(NODE_NODE_TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
+        ESP_LOGI(NODE_TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
         node_retry_number = 0;
         xEventGroupSetBits(s_wifi_event_group, NODE_WIFI_CONNECTED_BIT);
     }
 }
 
-esp_error_t node_init()
+esp_err_t node_init()
 {
     s_wifi_event_group = xEventGroupCreate();
 
@@ -61,7 +61,7 @@ esp_error_t node_init()
             .password = NODE_PASSWORD,
             .threshold.authmode = ESP_WIFI_SCAN_AUTH_MODE_THRESHOLD,
             .sae_pwe_h2e = ESP_WIFI_SAE_MODE,
-            .sae_h2e_identifier = EXAMPLE_H2E_IDENTIFIER,
+            .sae_h2e_identifier = NODE_H2E_IDENTIFIER,
             #ifdef CONFIG_ESP_WIFI_WPA3_COMPATIBLE_SUPPORT
             .disable_wpa3_compatible_mode = 0,
             #endif
@@ -74,14 +74,14 @@ esp_error_t node_init()
     ESP_LOGI(NODE_TAG, "wifi_init_sta finished.");
 
     EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
-            WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
+            NODE_WIFI_CONNECTED_BIT | NODE_WIFI_FAIL_BIT,
             pdFALSE,
             pdFALSE,
             portMAX_DELAY);
 
-    if (bits & WIFI_CONNECTED_BIT) {
+    if (bits & NODE_WIFI_CONNECTED_BIT) {
         ESP_LOGI(NODE_TAG, "connected to ap SSID:%s password:%s", NODE_SSID, NODE_PASSWORD);
-    } else if (bits & WIFI_FAIL_BIT) {
+    } else if (bits & NODE_WIFI_FAIL_BIT) {
         ESP_LOGI(NODE_TAG, "Failed to connect to SSID:%s, password:%s",NODE_SSID, NODE_PASSWORD);
     } else {
         ESP_LOGE(NODE_TAG, "UNEXPECTED EVENT");

@@ -1,3 +1,4 @@
 {
-    "cmake.sourceDirectory": "C:/Users/werci/Documents/university/Hackathon/wifi-sensing/firmware"
+    "cmake.sourceDirectory": "C:/Users/werci/Documents/university/Hackathon/wifi-sensing/firmware",
+    "idf.currentSetup": "C:\\esp\\v6.1\\esp-idf"
 }
