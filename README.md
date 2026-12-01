@@ -1,6 +1,6 @@
 # Wi-Fi CSI – sześć kierunków z jednego UART
 
-HOST (rola 0) jest podłączony do PC i ma REPORT_ENABLE=1. NODE_1 i NODE_2 pracują po ESP-NOW i mogą mieć REPORT_ENABLE=0. Firmware pozostaje przy SENSE_SLOT_MS=15. Punkt 4 z rysunku użytkownika to HOST.
+HOST (rola 0) jest podłączony do PC i ma REPORT_ENABLE=1. NODE_1 i NODE_2 pracują po ESP-NOW i mogą mieć REPORT_ENABLE=0. Firmware używa SENSE_SLOT_MS=20 (ta sama wartość jest w lacza.py jako SLOT_US). Punkt 4 z rysunku użytkownika to HOST.
 
     python -m pip install -r requirements.txt
     python rejestrator_espnow.py COM3 tlo_6.csv --start
@@ -10,6 +10,15 @@ Zakończ każde nagranie przez Ctrl+C. Zbierz 1–2 min spokojnego tła i oddzie
 
     python bramka.py tlo_6.csv drzwi_6.csv --start 0 --wynik proba6
     python raport_sesji.py drzwi_6.csv --tlo tlo_6.csv --bramka proba6
+
+Podgląd na żywo (drugi terminal, w trakcie nagrywania; port szeregowy może mieć otwarty tylko rejestrator):
+
+    python podglad.py drzwi_6.csv
+    python podglad.py drzwi_6.csv --tlo tlo_6.csv --sciezka 1,2
+
+Bez --tlo pierwsze 4 s nagrania są tłem – wtedy pokój powinien być pusty i spokojny. Tło z --tlo musi pochodzić z tego samego ustawienia płytek.
+
+Format danych CSI: kolumna data ma 102 liczby = 51 podnośnych (-26..-1, +2..+26) jako pary (urojona, rzeczywista). dane.py zamienia je na 51 amplitud i pomija 3 pierwsze rundy po starcie HOST-a (niepewne znaczniki czasu).
 
 W drzwi_6_analiza.html znajdziesz jakość każdego kierunku oraz sześć przebiegów CSI względem tła. Braki są widoczne jako przerwy. Zestaw przebiegi z czasami fizycznych przejść. Zapis RUCH_PRZY_PROGU sygnalizuje epizod widoczny między nodami bez ustalonego kierunku i nie zmienia licznika. V2 kalibruje każdy kierunek osobno. Po stronie 1 i 2 wystarczy aktywność jednego z dwóch kierunków danej pary HOST–node. Kolejność pobudzeń tych dwóch stron decyduje o wejściu lub wyjściu. Para NODE_1–NODE_2 dodaje informację o ruchu przy progu. Bramka wymaga jakości przynajmniej jednego kierunku dla każdej strony, żeby zachować sekwencję.
 
