@@ -11,15 +11,16 @@
 /*
  * Reports CSI paths over the console UART (USB) as one text line per path:
  *
- * CSI_DATA,round,tx,rx,rssi,noise_floor,first_word_invalid,dropped,len,"[v0,v1,...]"
+ * CSI_DATA,round,time_us,tx,rx,rssi,noise_floor,dropped,len,"[v0,v1,...]"
  *
  *   round              round in which tx broadcast (counted by the HOST)
+ *   time_us            when rx received it, on the HOST's clock
+ *                      (microseconds since the HOST booted)
  *   tx, rx             0 = HOST, 1 = NODE_1, 2 = NODE_2
  *   rssi, noise_floor  dBm, as measured by rx
- *   first_word_invalid 1 = the first values may be unreliable
  *   dropped            total paths dropped so far because UART was too slow
- *   len                number of values in the list (104)
- *   [v0,v1,...]        52 subcarriers -26..-1, +1..+26 as (imaginary, real) pairs
+ *   len                number of values in the list (102)
+ *   [v0,v1,...]        51 subcarriers -26..-1, +2..+26 as (imaginary, real) pairs
  *
  * ESP_LOG lines are printed on the same port: read only lines that start
  * with "CSI_DATA".

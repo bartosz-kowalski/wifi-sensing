@@ -4,21 +4,29 @@
  * Data flow on every device:
  *
  *   1. csi_rx_cb()      Wi-Fi driver measured the CSI of a received frame.
- *                       We copy it into a small ring of recent captures.
+ *                       We copy it, with the local receive time, into a
+ *                       small ring of recent captures.
  *
  *   2. espnow_recv_cb() An ESP-NOW frame with our packet arrived. We look up
  *                       the capture of that exact frame (same MAC, same
  *                       hardware timestamp), store it as "latest CSI from
  *                       this sender" and report it. Then we report the CSI
  *                       carried inside the packet.
- *                       A node that hears the HOST also starts its slot timer.
+ *                       A node that hears the HOST also updates its clock
+ *                       offset and starts its slot timer.
  *
- *   3. send_broadcast() Our slot came: we broadcast a packet with our MAC, IP
- *                       and the CSI we measured from the previous two
- *                       broadcasts.
+ *   3. send_broadcast() Our slot came: we broadcast a packet with our MAC, IP,
+ *                       send time and the CSI we measured from the previous
+ *                       two broadcasts.
  *
  * Timing: the HOST broadcasts every 3 * slot_ms (periodic timer).
  * NODE_n broadcasts n * slot_ms after it hears the HOST (one-shot timer).
+ *
+ * Time: all timestamps are on the HOST's clock (microseconds since the HOST
+ * booted). Every HOST packet carries its send time; a node keeps
+ *     offset = host send time - local receive time
+ * and converts its own times with host_time = local_time + offset.
+ * The error is the HOST's transmit delay (typically well under 1 ms).
  */
 
 #include <stdio.h>
@@ -39,7 +47,7 @@
 static const char *TAG = "sense";
 
 #define SENSE_MAGIC     (0x5C51)
-#define SENSE_VERSION   (1)
+#define SENSE_VERSION   (2)
 
 /* LLTF on the ESP32: 64 subcarriers x 2 bytes, stored in the order
  * 0, 1, ..., 31, -32, -31, ..., -1. */
@@ -47,6 +55,9 @@ static const char *TAG = "sense";
 
 /* How many recent CSI captures we remember (any sender, any frame type). */
 #define CAPTURE_RING    (8)
+
+/* tx_role value of an empty record. */
+#define NO_ROLE         (0xFF)
 
 static const uint8_t BROADCAST_MAC[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
@@ -57,12 +68,11 @@ static const uint8_t BROADCAST_MAC[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 /* CSI that the sender measured from one earlier broadcast. */
 typedef struct __attribute__((packed))
 {
-    uint8_t valid;               /* 0 = nothing measured yet               */
-    uint8_t tx_role;             /* Who sent the measured broadcast        */
-    uint32_t round;              /* In which round it was sent             */
+    uint8_t tx_role;             /* Who sent the measured broadcast, NO_ROLE = empty */
+    uint8_t rounds_ago;          /* Its round = packet.round - rounds_ago  */
     int8_t rssi;
     int8_t noise_floor;
-    uint8_t first_word_invalid;
+    uint32_t age_us;             /* Measured at packet.time_us - age_us    */
     int8_t csi[SENSE_CSI_LEN];
 } csi_record_t;
 
@@ -72,13 +82,13 @@ typedef struct __attribute__((packed))
     uint8_t version;
     uint8_t role;                /* Sender                                 */
     uint32_t round;              /* Round number, set by the HOST          */
+    uint64_t time_us;            /* Send time, HOST clock                  */
     uint8_t mac[6];              /* Sender MAC                             */
     uint32_t ip;                 /* Sender IPv4 address                    */
     csi_record_t records[2];     /* [0] = two broadcasts ago, [1] = previous */
 } sense_packet_t;
 
-/* ESP-NOW v1 payload limit is 250 bytes. 52 subcarriers were chosen so that
- * two CSI records fit. */
+/* ESP-NOW v1 payload limit is 250 bytes. */
 _Static_assert(sizeof(sense_packet_t) <= ESP_NOW_MAX_DATA_LEN, "sense packet too big for ESP-NOW");
 
 /* ------------------------------------------------------------------------ */
@@ -90,12 +100,23 @@ typedef struct
 {
     bool used;
     uint8_t mac[6];
-    uint32_t timestamp;          /* rx_ctrl.timestamp, identifies the frame */
+    uint32_t hw_timestamp;       /* rx_ctrl.timestamp, identifies the frame */
+    int64_t local_us;            /* esp_timer time when it was captured    */
     int8_t rssi;
     int8_t noise_floor;
-    uint8_t first_word_invalid;
     int8_t csi[SENSE_CSI_LEN];
 } capture_t;
+
+/* Latest CSI we measured from one device's broadcast. */
+typedef struct
+{
+    bool valid;
+    uint32_t round;
+    int64_t time_us;             /* HOST clock                             */
+    int8_t rssi;
+    int8_t noise_floor;
+    int8_t csi[SENSE_CSI_LEN];
+} measurement_t;
 
 static sense_config_t s_cfg;
 static uint8_t s_mac[6];
@@ -103,17 +124,38 @@ static uint8_t s_mac[6];
 static capture_t s_captures[CAPTURE_RING];
 static int s_capture_next;
 
-/* Latest CSI we measured from each device's broadcast (index = role). */
-static csi_record_t s_latest[SENSE_NUM_DEVICES];
+/* Latest measurement of each device's broadcast (index = role). */
+static measurement_t s_latest[SENSE_NUM_DEVICES];
 
 /* Current round. The HOST counts it up, nodes copy it from the HOST. */
 static uint32_t s_round;
 
+/* host_time = local_time + s_clock_offset (0 on the HOST). */
+static int64_t s_clock_offset;
+
+/* Clock offset filter: the largest of the last OFFSET_WINDOW samples.
+ * Delays only ever make a sample too small, so the largest is the best. */
+#define OFFSET_WINDOW    (32)          /* ~2 s of HOST broadcasts            */
+#define OFFSET_RESET_US  (100000)      /* Jump > 100 ms: HOST restarted      */
+
+static int64_t s_offset_samples[OFFSET_WINDOW];
+static int s_offset_count;             /* How many entries are filled        */
+static int s_offset_next;              /* Where the next sample goes         */
+
+/* Callback delay filter: smallest (callback time - hardware time) of the
+ * last CB_WINDOW frames. The difference is a constant plus the callback
+ * delay; the smallest one has (almost) no delay. */
+#define CB_WINDOW  (64)
+
+static uint32_t s_cb_samples[CB_WINDOW];
+static int s_cb_count;
+static int s_cb_next;
+
 /* Frames for which no CSI capture was found (for debugging). */
 static uint32_t s_csi_missing;
 
-/* Protects s_captures, s_latest and s_round (used by the Wi-Fi task and the
- * esp_timer task). */
+/* Protects s_captures, s_latest, s_round and s_clock_offset (used by the
+ * Wi-Fi task and the esp_timer task). */
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static esp_timer_handle_t s_timer;
@@ -121,39 +163,157 @@ static esp_timer_handle_t s_timer;
 /* false = don't broadcast (set by sense_set_running). */
 static volatile bool s_running;
 
+/* Last round reported per path [tx][rx], to skip repeats. A device that
+ * misses a broadcast sends its old measurement again in the next packet. */
+static bool s_reported_any[SENSE_NUM_DEVICES][SENSE_NUM_DEVICES];
+static uint32_t s_reported_round[SENSE_NUM_DEVICES][SENSE_NUM_DEVICES];
+
 /* ------------------------------------------------------------------------ */
 /* Helpers                                                                  */
 /* ------------------------------------------------------------------------ */
 
-/* Copies the 52 used LLTF subcarriers into out[], in frequency order:
- * -26..-1 (buffer subcarriers 38..63), then +1..+26 (buffer 1..26).
- * DC (0) and the guard subcarriers (27..37) are always empty. */
+/* Copies the 51 usable LLTF subcarriers into out[], in frequency order:
+ *   -26..-1  = buffer subcarriers 38..63
+ *   +2..+26  = buffer subcarriers 2..26
+ * Left out: DC (0), the guard band (27..37) and +1, which sits in the
+ * buffer's first 4 bytes that the ESP32 marks as invalid
+ * (first_word_invalid; it always reads 17,0). */
 static void copy_used_subcarriers(const int8_t *lltf, int8_t *out)
 {
     memcpy(out, &lltf[38 * 2], 26 * 2);
-    memcpy(out + 26 * 2, &lltf[1 * 2], 26 * 2);
+    memcpy(out + 26 * 2, &lltf[2 * 2], 25 * 2);
 }
 
-/* Reports one path to the path callback, if there is one. */
-static void report_path(uint32_t round, uint8_t tx_role, uint8_t rx_role,
-                        int8_t rssi, int8_t noise_floor, uint8_t first_word_invalid,
-                        const int8_t *csi)
+/* Adds one offset sample and returns the largest sample in the window.
+ * Called only from the Wi-Fi task. */
+static int64_t offset_filter_add(int64_t sample)
+{
+    /* A big jump means the HOST restarted: forget the old samples. */
+    int64_t jump = sample - s_clock_offset;
+    if (jump < 0)
+    {
+        jump = -jump;
+    }
+    if (s_offset_count > 0 && jump > OFFSET_RESET_US)
+    {
+        s_offset_count = 0;
+        s_offset_next = 0;
+    }
+
+    s_offset_samples[s_offset_next] = sample;
+    s_offset_next = (s_offset_next + 1) % OFFSET_WINDOW;
+    if (s_offset_count < OFFSET_WINDOW)
+    {
+        s_offset_count++;
+    }
+
+    int64_t best = s_offset_samples[0];
+    for (int i = 1; i < s_offset_count; i++)
+    {
+        if (s_offset_samples[i] > best)
+        {
+            best = s_offset_samples[i];
+        }
+    }
+    return best;
+}
+
+/* Adds one sample and returns the smallest in the window.
+ * Called only from the Wi-Fi task. */
+static uint32_t cb_delay_filter_add(uint32_t sample)
+{
+    s_cb_samples[s_cb_next] = sample;
+    s_cb_next = (s_cb_next + 1) % CB_WINDOW;
+    if (s_cb_count < CB_WINDOW)
+    {
+        s_cb_count++;
+    }
+
+    uint32_t smallest = s_cb_samples[0];
+    for (int i = 1; i < s_cb_count; i++)
+    {
+        if (s_cb_samples[i] < smallest)
+        {
+            smallest = s_cb_samples[i];
+        }
+    }
+    return smallest;
+}
+
+/* Current time on the HOST clock. */
+static int64_t host_time_now(void)
+{
+    taskENTER_CRITICAL(&s_lock);
+    int64_t offset = s_clock_offset;
+    taskEXIT_CRITICAL(&s_lock);
+
+    return esp_timer_get_time() + offset;
+}
+
+/* Reports one path to the path callback, unless this exact path and round
+ * was already reported. Called only from the Wi-Fi task. */
+static void report_path(uint32_t round, int64_t time_us, uint8_t tx_role, uint8_t rx_role,
+                        int8_t rssi, int8_t noise_floor, const int8_t *csi)
 {
     if (s_cfg.path_cb == NULL)
     {
         return;
     }
+    if (tx_role >= SENSE_NUM_DEVICES || rx_role >= SENSE_NUM_DEVICES)
+    {
+        return;
+    }
 
-    sense_path_t path;
+    /* Repeat of the last reported round on this path: skip. */
+    if (s_reported_any[tx_role][rx_role] && s_reported_round[tx_role][rx_role] == round)
+    {
+        return;
+    }
+    s_reported_any[tx_role][rx_role] = true;
+    s_reported_round[tx_role][rx_role] = round;
+
+    /* Static: keep it off the Wi-Fi task's stack. Only the Wi-Fi task
+     * calls this function. */
+    static sense_path_t path;
     path.round = round;
+    path.time_us = time_us;
     path.tx_role = tx_role;
     path.rx_role = rx_role;
     path.rssi = rssi;
     path.noise_floor = noise_floor;
-    path.first_word_invalid = first_word_invalid;
     memcpy(path.csi, csi, SENSE_CSI_LEN);
 
     s_cfg.path_cb(&path);
+}
+
+/* Fills one packet record from our latest measurement of `role`. */
+static void fill_record(csi_record_t *rec, uint8_t role, uint32_t packet_round, int64_t packet_time)
+{
+    const measurement_t *m = &s_latest[role];
+
+    memset(rec, 0, sizeof(*rec));
+    rec->tx_role = NO_ROLE;
+
+    if (!m->valid)
+    {
+        return;
+    }
+
+    uint32_t rounds_ago = packet_round - m->round;
+    int64_t age = packet_time - m->time_us;
+
+    /* Too old to describe in the record fields: leave it empty. */
+    if (rounds_ago > 255 || age < 0 || age > UINT32_MAX)
+    {
+        return;
+    }
+
+    rec->tx_role = role;
+    rec->rounds_ago = (uint8_t)rounds_ago;
+    rec->rssi = m->rssi;
+    rec->noise_floor = m->noise_floor;
+    rec->age_us = (uint32_t)age;
+    memcpy(rec->csi, m->csi, SENSE_CSI_LEN);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -167,7 +327,7 @@ static void send_broadcast(void)
         return;
     }
 
-    /* Static: 244 bytes, keep it off the esp_timer task's stack.
+    /* Static: 246 bytes, keep it off the esp_timer task's stack.
      * Only the esp_timer task calls this function. */
     static sense_packet_t packet;
 
@@ -182,8 +342,10 @@ static void send_broadcast(void)
         s_round++;
     }
     packet.round = s_round;
-    packet.records[0] = s_latest[two_before];
-    packet.records[1] = s_latest[previous];
+    int64_t now = esp_timer_get_time() + s_clock_offset;
+    packet.time_us = (uint64_t)now;
+    fill_record(&packet.records[0], two_before, packet.round, now);
+    fill_record(&packet.records[1], previous, packet.round, now);
     taskEXIT_CRITICAL(&s_lock);
 
     packet.magic = SENSE_MAGIC;
@@ -230,6 +392,8 @@ static void csi_rx_cb(void *ctx, wifi_csi_info_t *info)
         return;
     }
 
+    int64_t now = esp_timer_get_time();
+
     taskENTER_CRITICAL(&s_lock);
 
     capture_t *cap = &s_captures[s_capture_next];
@@ -237,10 +401,16 @@ static void csi_rx_cb(void *ctx, wifi_csi_info_t *info)
 
     cap->used = true;
     memcpy(cap->mac, info->mac, 6);
-    cap->timestamp = info->rx_ctrl.timestamp;
+    cap->hw_timestamp = info->rx_ctrl.timestamp;
+    /* Callback time minus hardware receive time. 32-bit unsigned maths
+     * keeps this correct when the hardware counter wraps (every ~71 min). */
+    uint32_t raw = (uint32_t)now - info->rx_ctrl.timestamp;
+    uint32_t base = cb_delay_filter_add(raw);
+
+    /* Remove the extra delay this callback had compared to the fastest one. */
+    cap->local_us = now - (int64_t)(raw - base);
     cap->rssi = info->rx_ctrl.rssi;
     cap->noise_floor = info->rx_ctrl.noise_floor;
-    cap->first_word_invalid = info->first_word_invalid ? 1 : 0;
     copy_used_subcarriers(info->buf, cap->csi);
 
     taskEXIT_CRITICAL(&s_lock);
@@ -253,6 +423,8 @@ static void espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data,
     {
         return;
     }
+
+    int64_t local_now = esp_timer_get_time();
 
     /* Copy out: the received data has no alignment guarantee. Static to keep
      * it off the Wi-Fi task's stack; only the Wi-Fi task runs this. */
@@ -271,40 +443,29 @@ static void espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data,
     uint8_t tx = packet.role;
     uint8_t me = s_cfg.role;
 
-    /* 1. A node that hears the HOST: take over the round number and start
-     *    the timer for our own slot. Done first to keep the timing tight. */
-    if (me != SENSE_ROLE_HOST && tx == SENSE_ROLE_HOST && s_running)
-    {
-        taskENTER_CRITICAL(&s_lock);
-        s_round = packet.round;
-        taskEXIT_CRITICAL(&s_lock);
-
-        esp_timer_stop(s_timer);   /* Error if not running: that's fine */
-        esp_timer_start_once(s_timer, (uint64_t)me * s_cfg.slot_ms * 1000);
-    }
-
-    /* 2. Find the CSI of this exact frame: same sender MAC and same
-     *    hardware receive timestamp. */
+        /* 1. Find the CSI of this exact frame: same sender MAC and same
+     *    hardware receive timestamp. Its local_us is the earliest time we
+     *    know of that this frame arrived. */
+    static measurement_t direct;
     bool found = false;
-    csi_record_t direct = {0};
+    int64_t rx_local_us = local_now;   /* Fallback if there is no capture */
 
     taskENTER_CRITICAL(&s_lock);
     for (int i = 0; i < CAPTURE_RING; i++)
     {
         capture_t *cap = &s_captures[i];
         if (cap->used
-            && cap->timestamp == info->rx_ctrl->timestamp
+            && cap->hw_timestamp == info->rx_ctrl->timestamp
             && memcmp(cap->mac, info->src_addr, 6) == 0)
         {
-            direct.valid = 1;
-            direct.tx_role = tx;
+            rx_local_us = cap->local_us;
+
+            direct.valid = true;
             direct.round = packet.round;
             direct.rssi = cap->rssi;
             direct.noise_floor = cap->noise_floor;
-            direct.first_word_invalid = cap->first_word_invalid;
             memcpy(direct.csi, cap->csi, SENSE_CSI_LEN);
 
-            s_latest[tx] = direct;
             cap->used = false;
             found = true;
             break;
@@ -316,11 +477,35 @@ static void espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data,
     }
     taskEXIT_CRITICAL(&s_lock);
 
-    /* 3. Report the path we measured ourselves: tx -> me. */
+    /* 2. A node that hears the HOST: update the clock offset, take over
+     *    the round number and start the timer for our own slot. */
+    if (me != SENSE_ROLE_HOST && tx == SENSE_ROLE_HOST)
+    {
+        int64_t offset = offset_filter_add((int64_t)packet.time_us - rx_local_us);
+
+        taskENTER_CRITICAL(&s_lock);
+        s_round = packet.round;
+        s_clock_offset = offset;
+        taskEXIT_CRITICAL(&s_lock);
+
+        if (s_running)
+        {
+            esp_timer_stop(s_timer);   /* Error if not running: that's fine */
+            esp_timer_start_once(s_timer, (uint64_t)me * s_cfg.slot_ms * 1000);
+        }
+    }
+
+    /* 3. Our own measurement of this frame (tx -> me), with the updated
+     *    clock, and report it. */
     if (found)
     {
-        report_path(direct.round, tx, me, direct.rssi, direct.noise_floor,
-                    direct.first_word_invalid, direct.csi);
+        taskENTER_CRITICAL(&s_lock);
+        direct.time_us = rx_local_us + s_clock_offset;
+        s_latest[tx] = direct;
+        taskEXIT_CRITICAL(&s_lock);
+
+        report_path(direct.round, direct.time_us, tx, me,
+                    direct.rssi, direct.noise_floor, direct.csi);
     }
 
     /* 4. Report the paths the sender measured: record.tx_role -> tx.
@@ -329,10 +514,13 @@ static void espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data,
     for (int i = 0; i < 2; i++)
     {
         csi_record_t *rec = &packet.records[i];
-        if (rec->valid && rec->tx_role < SENSE_NUM_DEVICES && rec->tx_role != tx)
+        if (rec->tx_role < SENSE_NUM_DEVICES && rec->tx_role != tx)
         {
-            report_path(rec->round, rec->tx_role, tx, rec->rssi, rec->noise_floor,
-                        rec->first_word_invalid, rec->csi);
+            uint32_t round = packet.round - rec->rounds_ago;
+            int64_t time_us = (int64_t)packet.time_us - rec->age_us;
+
+            report_path(round, time_us, rec->tx_role, tx,
+                        rec->rssi, rec->noise_floor, rec->csi);
         }
     }
 }
@@ -398,9 +586,13 @@ esp_err_t sense_start(const sense_config_t *cfg)
     s_cfg = *cfg;
     s_running = cfg->start_running;
     s_round = 0;
+    s_clock_offset = 0;
+    s_offset_count = 0;
+    s_offset_next = 0;
     s_capture_next = 0;
     memset(s_captures, 0, sizeof(s_captures));
     memset(s_latest, 0, sizeof(s_latest));
+    memset(s_reported_any, 0, sizeof(s_reported_any));
 
     ESP_ERROR_CHECK(esp_wifi_get_mac(s_cfg.wifi_if, s_mac));
 
@@ -471,4 +663,9 @@ uint32_t sense_get_round(void)
     uint32_t round = s_round;
     taskEXIT_CRITICAL(&s_lock);
     return round;
+}
+
+int64_t sense_get_time_us(void)
+{
+    return host_time_now();
 }

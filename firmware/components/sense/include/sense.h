@@ -32,20 +32,23 @@
 #define SENSE_ROLE_NODE_2   2
 #define SENSE_NUM_DEVICES   3
 
-/* CSI per path: the 52 used subcarriers of the LLTF field, 2 bytes each
- * (imaginary, real), in frequency order -26..-1, +1..+26. */
-#define SENSE_CSI_SUBCARRIERS  (52)
+/* CSI per path: 51 subcarriers of the LLTF field, 2 bytes each
+ * (imaginary, real), in frequency order -26..-1, +2..+26.
+ * Subcarrier +1 is left out: the ESP32 marks it invalid on every packet. */
+#define SENSE_CSI_SUBCARRIERS  (51)
 #define SENSE_CSI_LEN          (SENSE_CSI_SUBCARRIERS * 2)
 
-/* One measured path: what rx_role measured when tx_role broadcast. */
+/* One measured path: what rx_role measured when tx_role broadcast.
+ * Each path is reported once (repeats of the same round are dropped). */
 typedef struct sense_path
 {
     uint32_t round;              /* Round in which tx_role broadcast        */
+    int64_t time_us;             /* When rx_role received it, on the HOST's
+                                    clock (us since the HOST booted)        */
     uint8_t tx_role;
     uint8_t rx_role;
     int8_t rssi;                 /* dBm                                     */
     int8_t noise_floor;          /* dBm                                     */
-    uint8_t first_word_invalid;  /* 1 = first subcarrier values unreliable  */
     int8_t csi[SENSE_CSI_LEN];
 } sense_path_t;
 
@@ -80,5 +83,9 @@ bool sense_is_running(void);
 
 /* Current round number (counted by the HOST). */
 uint32_t sense_get_round(void);
+
+/* Current time on the HOST's clock, in us. On a node this is only valid
+ * after it has heard the HOST at least once. */
+int64_t sense_get_time_us(void);
 
 #endif

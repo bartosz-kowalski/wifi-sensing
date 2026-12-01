@@ -13,6 +13,7 @@
  */
 
 #include <ctype.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -71,7 +72,7 @@ static void print_task(void *arg)
     /* Static: big buffers, kept off the task stack. One print task only. */
     static sense_path_t path;
 
-    /* About 60 characters of header + 104 values of up to 5 characters. */
+    /* About 70 characters of header + 102 values of up to 5 characters. */
     static char line[700];
 
     while (1)
@@ -81,13 +82,13 @@ static void print_task(void *arg)
         int pos = 0;
 
         pos += snprintf(line + pos, sizeof(line) - pos,
-                        "CSI_DATA,%lu,%d,%d,%d,%d,%d,%lu,%d,\"[",
+                        "CSI_DATA,%lu,%" PRId64 ",%d,%d,%d,%d,%lu,%d,\"[",
                         (unsigned long)path.round,
+                        path.time_us,
                         path.tx_role,
                         path.rx_role,
                         path.rssi,
                         path.noise_floor,
-                        path.first_word_invalid,
                         (unsigned long)s_dropped,
                         SENSE_CSI_LEN);
 

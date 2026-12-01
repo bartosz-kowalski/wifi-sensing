@@ -6,15 +6,15 @@
 /* ======================================================================== */
 
 /* Enable exactly one of HOST / NODE. */
-#define HOST_ENABLE     (1)     /* Access point, starts every round         */
-#define NODE_ENABLE     (0)     /* Station, connects to the host            */
+#define HOST_ENABLE     (0)     /* Access point, starts every round         */
+#define NODE_ENABLE     (1)     /* Station, connects to the host            */
 
 /* Which node this is (only used when NODE_ENABLE = 1): 1 or 2. */
-#define NODE_ID         (1)
+#define NODE_ID         (2)
 
 /* Print CSI of all 6 paths on the USB serial port. Usually only the host,
  * but it works on any device (every device hears all three broadcasts). */
-#define REPORT_ENABLE   (1)
+#define REPORT_ENABLE   (0)
 
 /* ======================================================================== */
 /* Network                                                                  */
@@ -22,7 +22,7 @@
 
 #define NET_SSID        "trzech_pancernych_i_wilk"
 #define NET_PASSWORD    "3tankersandaWolf"  /* 8..63 characters */
-#define NET_CHANNEL     (6)                 /* 1..13 */
+#define NET_CHANNEL     (11)                /* 1..13 */
 
 /* Fixed addresses: HOST = .1, NODE_1 = .2, NODE_2 = .3 */
 #define NET_IP_HOST     ESP_IP4TOADDR(192, 168, 4, 1)
@@ -41,7 +41,7 @@
 
 /* Time between broadcasts in a round: HOST at 0, NODE_1 at 1 x offset,
  * NODE_2 at 2 x offset. One round takes 3 x offset. */
-#define SENSE_SLOT_MS   (15)
+#define SENSE_SLOT_MS   (20)
 
 /* HOST only: 1 = start the rounds right after boot,
  *            0 = wait for the "start" command on the serial port

@@ -1,3 +1,4 @@
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -29,7 +30,7 @@ static const char *TAG = "main";
  * Serial commands:
  *   start   start broadcasting (on the HOST: start the rounds)
  *   stop    stop broadcasting  (on the HOST: stops the whole network)
- *   status  print STATUS,running=<0|1>,round=<n>,dropped=<n>
+ *   status  print STATUS,running=<0|1>,round=<n>,time_us=<n>,dropped=<n>
  *   help    print the command list
  */
 static bool handle_command(const char *command)
@@ -46,9 +47,10 @@ static bool handle_command(const char *command)
 
     if (strcmp(command, "status") == 0)
     {
-        printf("STATUS,running=%d,round=%lu,dropped=%lu\n",
+        printf("STATUS,running=%d,round=%lu,time_us=%" PRId64 ",dropped=%lu\n",
                sense_is_running() ? 1 : 0,
                (unsigned long)sense_get_round(),
+               sense_get_time_us(),
                (unsigned long)report_get_dropped());
         return true;
     }
