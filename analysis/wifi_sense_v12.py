@@ -4,8 +4,13 @@ and show it live.
 
 Live (ESP32 connected to the PC), opens the plots and the zone map window:
     python wifi_sense.py live recording.csv --start --background tlo.csv
-    python wifi_sense.py live COM3 recording.csv --start --sniff --background tlo.csv
+    python wifi_sense.py live COM3 recording.csv --start --background tlo.csv
     (without a port: /dev/ttyUSB0)
+
+Sniffer only (no CSI: the ESP32 stops the rounds and captures probe
+requests; device fingerprints as in esp_sniffer_bez_scapy.py):
+    python wifi_sense.py live probes.csv --sniff
+    python wifi_sense.py replay probes.csv          (any *_probes.csv works)
 
 Replay a finished recording (same plots, no ESP32 needed):
     python wifi_sense.py replay recording.csv --background tlo.csv
@@ -83,7 +88,9 @@ Close the window or press Ctrl+C to stop.
 """
 import argparse
 import csv
+import hashlib
 import json
+import zlib
 import queue
 import sys
 import threading
@@ -970,6 +977,343 @@ class ZoneMap:
 
 
 # ---------------------------------------------------------------------------
+# Sniffer mode (live --sniff, or replay of a *_probes.csv): only probe
+# requests, no CSI. Parsing as in esp_sniffer_bez_scapy.py.
+# ---------------------------------------------------------------------------
+
+# Devices you know, by fingerprint ID (from esp_sniffer_bez_scapy.py). Add your own:
+# run the sniffer, note the ID of your phone, put it here.
+KNOWN_DEVICES = {
+    "2a889dc5a6": "lucian",
+    "35dd3b9dca": "iPhone ja i bartek",
+    "ef84cae9e1": "mikolaj",
+}
+
+# Tags 1 (Supported Rates), 45 (HT Capabilities) and 50 (Extended Rates)
+# depend on the phone's Wi-Fi chip, not on the (random) MAC address, so they
+# give a fingerprint that survives MAC randomisation. 191 / 255 only count as
+# "supports Wi-Fi 5 / 6" (their contents change).
+FIXED_HW_TAGS = {1, 45, 50}
+PROBE_DEDUP_S = 3.0           # Same device + same searched network: log once per 3 s
+SNIFF_COLORS = ("#257de0", "#f47230", "#00b894", "#6a4ce2",
+                "#ee7fac", "#c99a06", "#0e9aa7", "#8c564b")
+SNIFF_OTHER = "#b8bec6"       # Devices after the first 8
+SNIFF_TABLE_ROWS = 16
+SNIFF_LOG_ROWS = 14
+
+def parse_probe(hex_str):
+    """Reads a raw 802.11 probe request sent by the ESP32 (as
+    esp_sniffer_bez_scapy.py, no scapy needed). Returns a dict with the
+    fingerprint ID, sequence number, MAC and searched SSID, or None.
+
+    Frame: 24-byte header (frame control, duration, 3 addresses, sequence),
+    then tagged elements: 1 byte tag, 1 byte length, `length` bytes."""
+    try:
+        frame = bytes.fromhex(hex_str)
+    except (TypeError, ValueError):
+        return None
+
+    if len(frame) < 24 or frame[0] != 0x40:        # 0x40 = probe request
+        return None
+
+    # Some ESP32 settings append the 4-byte checksum (FCS): drop it if it fits.
+    if len(frame) >= 28 and zlib.crc32(frame[:-4]) == int.from_bytes(frame[-4:], "little"):
+        frame = frame[:-4]
+
+    # The +HTC flag in a management frame means 4 more header bytes.
+    offset = 28 if frame[1] & 0x80 else 24
+    core_bytes = bytearray()
+    has_ht_caps = False
+    ssid = ""
+    while offset < len(frame):
+        if offset + 2 > len(frame):
+            return None                 # cut-off element: unusable frame
+        tag_id, length = frame[offset:offset + 2]
+        end = offset + 2 + length
+        if end > len(frame):
+            return None
+        if tag_id == 0 and length:
+            ssid = frame[offset + 2:end].decode("utf-8", errors="ignore")
+        elif tag_id in FIXED_HW_TAGS:
+            core_bytes.extend(frame[offset:end])    # tag, length and contents
+            if tag_id == 45:
+                has_ht_caps = True
+        elif tag_id in {191, 255}:
+            core_bytes.append(tag_id)
+        offset = end
+
+    if not has_ht_caps:                 # Short frames without HT caps: skip
+        return None
+
+    return {
+        "id": hashlib.sha256(core_bytes).hexdigest()[:10],
+        "seq": int.from_bytes(frame[22:24], "little") >> 4,
+        "mac": frame[10:16].hex(":"),
+        "ssid": ssid or "<hidden>",
+    }
+
+
+def read_probe_rows(path):
+    """A *_probes.csv: rows (time_s since the start, rssi, frame_hex)."""
+    rows = []
+    with Path(path).open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            try:
+                rows.append((int(row["uart_arrival_us"]) / 1e6, int(row["rssi"]), row["frame_hex"]))
+            except (KeyError, ValueError):
+                continue
+    return rows
+
+
+def is_probe_file(path):
+    with Path(path).open(encoding="utf-8") as f:
+        return "frame_hex" in f.readline()
+
+
+def sniff_serial_worker(port, path, items, stop):
+    """Sniffer only: stops the CSI rounds, starts sniffing, saves every
+    PROBE line to `path` and queues it."""
+    origin = time.monotonic_ns()
+    pending = b""
+    with path.open("x", encoding="utf-8", newline="", buffering=1) as out:
+        writer = csv.writer(out)
+        writer.writerow(PROBE_HEADER)
+
+        time.sleep(2)
+        port.reset_input_buffer()
+        port.write(b"stop_sense\n")         # only the sniffer runs
+        port.write(b"start_sniff\n")
+        port.flush()
+
+        try:
+            while not stop.is_set():
+                chunk = port.read(min(4096, port.in_waiting or 1))
+                if not chunk:
+                    continue
+                arrival_us = (time.monotonic_ns() - origin) // 1000
+                lines = (pending + chunk).split(b"\n")
+                pending = lines.pop()
+                if len(pending) > 4096:
+                    pending = b""
+                for raw in lines:
+                    line = raw.rstrip(b"\r").decode("ascii", errors="replace")
+                    if line.startswith("PROBE,"):
+                        parts = line.split(",")
+                        if len(parts) != 3:
+                            continue
+                        try:
+                            rssi = int(parts[1])
+                        except ValueError:
+                            continue
+                        writer.writerow([arrival_us, rssi, parts[2]])
+                        items.put(("probe", arrival_us / 1e6, rssi, parts[2]))
+                    elif line.startswith(("CMD_", "STATUS", "HELP")):
+                        items.put(("text", line))
+        finally:
+            try:
+                port.write(b"stop_sniff\n")
+                port.flush()
+            except Exception:
+                pass
+            items.put(("text", f"Recording closed: {path}"))
+
+
+def probe_replay_worker(rows, items, stop, speed):
+    """Feeds a finished *_probes.csv at real-time speed (times `speed`)."""
+    if not rows:
+        items.put(("text", "No probe rows in the file."))
+        return
+    first = rows[0][0]
+    wall_start = time.monotonic()
+    for t, rssi, frame_hex in rows:
+        if stop.is_set():
+            return
+        wait = (t - first) / speed - (time.monotonic() - wall_start)
+        if wait > 0:
+            time.sleep(wait)
+        items.put(("probe", t, rssi, frame_hex))
+    items.put(("text", "Replay finished."))
+
+
+def run_sniffer(args, items, stop, title):
+    """Sniffer window: RSSI over time per device, a device table and a log."""
+
+    devices = {}            # ID -> dict with everything known about the device
+    mac_alias = {}          # MAC -> ID it was first seen with (as the reference)
+    last_logged = {}        # (ID, SSID) -> time, for the 3 s dedup
+    log_lines = []
+    total = 0
+    below = 0
+    not_probe = 0
+    arrivals = []           # Times of accepted probes, for probes/s
+    first_time = None
+    newest = None
+
+    plt.ion()
+    fig = plt.figure(figsize=(17, 10))
+    fig.canvas.manager.set_window_title(title)
+    grid = fig.add_gridspec(2, 2, width_ratios=[1.25, 1], height_ratios=[1.35, 1],
+                            wspace=0.06, hspace=0.25)
+    rssi_ax = fig.add_subplot(grid[0, 0])
+    table_ax = fig.add_subplot(grid[0, 1])
+    log_ax = fig.add_subplot(grid[1, :])
+    fig.subplots_adjust(left=0.05, right=0.99, top=0.92, bottom=0.04)
+
+    rssi_ax.set_title("Signal strength of each device's probe requests", loc="left",
+                      color=TEXT, fontsize=11)
+    rssi_ax.set_xlabel("seconds ago")
+    rssi_ax.set_ylabel("RSSI (dBm)")
+    rssi_ax.set_xlim(-args.sniff_window, 0)
+    rssi_ax.set_ylim(min(args.min_rssi - 10, -70), -20)
+    rssi_ax.axhline(args.min_rssi, color=TEXT2, linestyle=(0, (1, 3)), linewidth=1)
+    rssi_ax.text(0.995, args.min_rssi, f"min RSSI {args.min_rssi} dBm (weaker ones ignored) ",
+                 transform=rssi_ax.get_yaxis_transform(), ha="right", va="bottom",
+                 fontsize=8, color=TEXT2)
+    style_axis(rssi_ax)
+    scatters = {}           # ID -> scatter artist (made on first sight)
+
+    table_ax.axis("off")
+    table_ax.set_title("Devices (newest first)", loc="left", color=TEXT, fontsize=11)
+    table_ax.text(0.0, 0.97, f"   {'name':<20}{'ID':<12}{'RSSI':>5}{'seen':>7}{'probes':>8}"
+                             f"{'MACs':>6}  searching for",
+                  family="monospace", fontsize=9, color=TEXT2, va="top",
+                  transform=table_ax.transAxes)
+    row_dots = []
+    row_texts = []
+    for row in range(SNIFF_TABLE_ROWS):
+        y = 0.91 - row * 0.056
+        row_dots.append(table_ax.text(0.0, y, "", fontsize=11, va="top", transform=table_ax.transAxes))
+        row_texts.append(table_ax.text(0.03, y, "", family="monospace", fontsize=9, va="top",
+                                       color=TEXT, transform=table_ax.transAxes))
+
+    log_ax.axis("off")
+    log_ax.set_title("Log (same device + same searched network shown once per 3 s)", loc="left",
+                     color=TEXT, fontsize=11)
+    log_text = log_ax.text(0.0, 0.98, "", family="monospace", fontsize=9, va="top", color=TEXT,
+                           linespacing=1.45, transform=log_ax.transAxes)
+    fig.suptitle("Waiting for probe requests…", x=0.01, ha="left", color=TEXT, fontsize=12)
+
+    try:
+        while plt.fignum_exists(fig.number):
+            # 1. Take everything queued.
+            while True:
+                try:
+                    item = items.get_nowait()
+                except queue.Empty:
+                    break
+                if item[0] == "text":
+                    print(item[1], flush=True)
+                    continue
+
+                _, t, rssi, frame_hex = item
+                if first_time is None:
+                    first_time = t
+                newest = t
+                total += 1
+                if rssi < args.min_rssi:
+                    below += 1
+                    continue
+                info = parse_probe(frame_hex)
+                if info is None:
+                    not_probe += 1
+                    continue
+
+                mac = info["mac"]
+                if mac not in mac_alias:
+                    mac_alias[mac] = info["id"]
+                device_id = mac_alias[mac]
+                arrivals.append(t)
+
+                if device_id not in devices:
+                    color = SNIFF_COLORS[len(devices)] if len(devices) < len(SNIFF_COLORS) else SNIFF_OTHER
+                    devices[device_id] = {
+                        "name": KNOWN_DEVICES.get(device_id, "unknown"),
+                        "color": color, "first": t, "last": t, "rssi": rssi, "count": 0,
+                        "macs": set(), "ssids": set(), "times": [], "rssis": [],
+                    }
+                device = devices[device_id]
+                device["last"] = t
+                device["rssi"] = rssi
+                device["count"] += 1
+                device["macs"].add(mac)
+                if info["ssid"] != "<hidden>":
+                    device["ssids"].add(info["ssid"])
+                device["times"].append(t)
+                device["rssis"].append(rssi)
+
+                key = (device_id, info["ssid"])
+                if key not in last_logged or t - last_logged[key] >= PROBE_DEDUP_S:
+                    last_logged[key] = t
+                    clock = time.strftime("%H:%M:%S") if args.mode == "live" else f"{t - first_time:7.1f} s"
+                    log_lines.append(f"[{clock}] {device['name']:<20} | ID {device_id} | "
+                                     f"SEQ {info['seq']:4d} | {rssi:4d} dBm | MAC {mac} | "
+                                     f"searching for: {info['ssid']}")
+                    log_lines = log_lines[-SNIFF_LOG_ROWS:]
+                    print(log_lines[-1], flush=True)
+
+            # 2. Draw.
+            if newest is not None:
+                start = newest - args.sniff_window
+                for device_id, device in devices.items():
+                    while device["times"] and device["times"][0] < start - 1:
+                        device["times"].pop(0)
+                        device["rssis"].pop(0)
+                    points = np.column_stack([np.array(device["times"]) - newest,
+                                              np.array(device["rssis"])]) \
+                        if device["times"] else np.empty((0, 2))
+                    if device_id not in scatters:
+                        scatters[device_id] = rssi_ax.scatter([], [], s=26, color=device["color"],
+                                                             edgecolors="white", linewidths=0.6,
+                                                             label=f"{device['name']} ({device_id})")
+                    scatters[device_id].set_offsets(points)
+
+                # Legend: the 8 most recently seen devices.
+                recent = sorted(devices, key=lambda d: devices[d]["last"], reverse=True)[:8]
+                handles = [scatters[d] for d in recent]
+                rssi_ax.legend(handles=handles, loc="upper left", frameon=False, fontsize=8, ncol=2)
+
+                # Table: newest first.
+                order = sorted(devices, key=lambda d: devices[d]["last"], reverse=True)
+                for row in range(SNIFF_TABLE_ROWS):
+                    if row < len(order):
+                        device_id = order[row]
+                        device = devices[device_id]
+                        ago = newest - device["last"]
+                        ssids = ", ".join(sorted(device["ssids"])) or "-"
+                        if len(ssids) > 28:
+                            ssids = ssids[:27] + "…"
+                        row_dots[row].set_text("●")
+                        row_dots[row].set_color(device["color"])
+                        row_texts[row].set_text(f"{device['name'][:19]:<20}{device_id:<12}"
+                                                f"{device['rssi']:>5}{ago:>6.0f}s{device['count']:>8}"
+                                                f"{len(device['macs']):>6}  {ssids}")
+                        known = device_id in KNOWN_DEVICES
+                        row_texts[row].set_color(TEXT if known or ago < 30 else TEXT2)
+                        row_texts[row].set_fontweight("bold" if known else "normal")
+                    else:
+                        row_dots[row].set_text("")
+                        row_texts[row].set_text("")
+                if len(order) > SNIFF_TABLE_ROWS:
+                    row_texts[-1].set_text(f"… and {len(order) - SNIFF_TABLE_ROWS + 1} more")
+                    row_dots[-1].set_text("")
+
+                log_text.set_text("\n".join(log_lines))
+
+                while arrivals and arrivals[0] < newest - 10:
+                    arrivals.pop(0)
+                fig.suptitle(f"Sniffer   ·   {len(arrivals) / 10:.1f} probes/s   ·   "
+                             f"{len(devices)} devices   ·   {total} frames, {below} below "
+                             f"{args.min_rssi} dBm, {not_probe} not usable", x=0.01, ha="left",
+                             color=TEXT, fontsize=12)
+
+            plt.pause(REFRESH_S)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+
+
+# ---------------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------------
 
@@ -1453,7 +1797,9 @@ def main():
                       help=f"Serial port (default {DEFAULT_PORT}) and a new CSV file for the recording")
     live.add_argument("--baud", type=int, default=921600)
     live.add_argument("--start", action="store_true", help="Send 'start' (CSI rounds) after connecting")
-    live.add_argument("--sniff", action="store_true", help="Send 'start_sniff' after connecting")
+    live.add_argument("--sniff", action="store_true",
+                      help="Sniffer only: stop the CSI rounds, capture probe requests, show the "
+                           "sniffer window. OUTPUT then holds the probe requests")
 
     replay = modes.add_parser("replay", help="Show a finished recording")
     replay.add_argument("recording", type=Path)
@@ -1480,6 +1826,10 @@ def main():
         p.add_argument("--window", type=float, default=30.0, help="Seconds shown (default 30)")
         p.add_argument("--no-map", action="store_true", help="Plots only, without the zone map")
         p.add_argument("--heatmap", default="1,2", help="Direction for the heatmap, tx,rx (default 1,2)")
+        p.add_argument("--min-rssi", type=int, default=-65,
+                       help="Sniffer: ignore probe requests weaker than this (default -65 dBm)")
+        p.add_argument("--sniff-window", type=float, default=120.0,
+                       help="Sniffer: seconds shown in the RSSI plot (default 120)")
     args = parser.parse_args()
 
     items = queue.Queue()
@@ -1497,10 +1847,24 @@ def main():
             parser.error(f"{args.output} already exists – choose a new file name")
         import serial
         port = serial.Serial(args.port, args.baud, timeout=0.1)
-        worker = threading.Thread(target=serial_worker, daemon=True,
-                                  args=(port, args.output, items, stop, args.start, args.sniff))
-        title = f"Wi-Fi sensing · live · {args.port}"
+        if args.sniff:
+            sniffer = True
+            worker = threading.Thread(target=sniff_serial_worker, daemon=True,
+                                      args=(port, args.output, items, stop))
+            title = f"Wi-Fi sniffer · live · {args.port}"
+        else:
+            sniffer = False
+            worker = threading.Thread(target=serial_worker, daemon=True,
+                                      args=(port, args.output, items, stop, args.start, False))
+            title = f"Wi-Fi sensing · live · {args.port}"
+    elif is_probe_file(args.recording):
+        sniffer = True
+        rows = read_probe_rows(args.recording)
+        worker = threading.Thread(target=probe_replay_worker, daemon=True,
+                                  args=(rows, items, stop, args.speed))
+        title = f"Wi-Fi sniffer · replay · {args.recording.name}"
     else:
+        sniffer = False
         rows = read_csv_rows(args.recording)
         worker = threading.Thread(target=replay_worker, daemon=True,
                                   args=(rows, items, stop, args.speed))
@@ -1508,7 +1872,10 @@ def main():
 
     worker.start()
     try:
-        run(args, items, stop, title)
+        if sniffer:
+            run_sniffer(args, items, stop, title)
+        else:
+            run(args, items, stop, title)
     finally:
         stop.set()
         worker.join(timeout=2)
