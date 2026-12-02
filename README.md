@@ -10,8 +10,6 @@ System bezpieczeństwa oparty na **Channel State Information (CSI)** z sieci Wi-
 
 Żadne z urządzeń nie musi być noszone przez obserwowaną osobę (*device-free sensing* [1, 2]).
 
-> Plik programu w repozytorium nazywa się obecnie `wifi_sense_v12.py`. Poniżej używamy nazwy `wifi_sense.py`: zmieńcie nazwę albo podstawcie właściwą.
-
 ---
 
 ## Spis treści
@@ -109,10 +107,10 @@ Po prawej stronie jest **mapa stref**:
 
 ### 1.3 Sniffer (`--sniff`)
 
-Program wysyła `stop_sense` i `start_sniff`, więc działa wyłącznie sniffer. Probe requesty są parsowane bez zewnętrznych bibliotek (jak w `esp_sniffer_bez_scapy.py`):
+Program wysyła `stop_sense` i `start_sniff`, więc działa wyłącznie sniffer. Probe requesty są parsowane bez zewnętrznych bibliotek:
 
-- **Odcisk urządzenia:** SHA-256 z elementów 1 (Supported Rates), 45 (HT Capabilities) i 50 (Extended Rates) oraz z obecności elementów 191 / 255 (Wi-Fi 5 / 6). Te pola zależą od układu radiowego, a nie od losowego adresu MAC, dlatego odcisk przetrwa randomizację MAC [12, 13].
-- **Przypisanie adresów:** adres MAC zostaje przypisany do pierwszego odcisku, z którym go widziano.
+- **Fingerprint urządzenia:** SHA-256 z elementów 1 (Supported Rates), 45 (HT Capabilities) i 50 (Extended Rates) oraz z obecności elementów 191 / 255 (Wi-Fi 5 / 6). Te pola zależą od układu radiowego, a nie od losowego adresu MAC, dlatego odcisk przetrwa randomizację MAC [12, 13].
+- **Przypisanie adresów:** adres MAC zostaje przypisany do pierwszego fingerprinta, z którym go widziano.
 - **Znane urządzenia:** nazwy podaje słownik `KNOWN_DEVICES`.
 - **Log:** to samo urządzenie szukające tej samej sieci pojawia się najwyżej raz na 3 s.
 
@@ -146,29 +144,15 @@ Wifi-sensing/
 
 ### 3.1 Sprzęt
 
-- 3 × ESP32 (klasyczny, `target = esp32`; płytki typu DevKitC / WROOM-32) z kablami USB.
+- 3 × ESP32 (`target = esp32`; płytki typu DevKitC) z kablami USB.
 - PC z Linuksem (testowane na Linux Mint) lub Windows. Do PC podłączony jest tylko HOST; węzły wystarczy zasilić z ładowarki USB.
-- Ustawienie: płytki w trójkącie, najlepiej **3–5 m** od siebie, na wysokości tułowia (~1–1,2 m), z modułami zwróconymi tak samo. HOST trzymajcie z dala od laptopa (przedłużacz USB).
+- Ustawienie: płytki w trójkącie, najlepiej **3–5 m** od siebie, na wysokości tułowia (~1–1,2 m), z modułami zwróconymi ku sobie. HOST należy umieścić z dala od laptopa.
 
 ### 3.2 Firmware
 
-**1. Zainstaluj ESP-IDF 5.5.2** (wersja zapisana w `firmware/dependencies.lock`).
+**1. Zainstaluj ESP-IDF 6.11**.
 
-Linux (Debian/Ubuntu/Mint):
-
-```bash
-sudo apt install git wget flex bison gperf python3 python3-pip python3-venv \
-                 cmake ninja-build ccache libffi-dev libssl-dev dfu-util libusb-1.0-0
-mkdir -p ~/esp && cd ~/esp
-git clone -b v5.5.2 --recursive https://github.com/espressif/esp-idf.git
-cd esp-idf && ./install.sh esp32
-. ./export.sh            # w każdym nowym terminalu (albo alias get_idf)
-sudo usermod -aG dialout $USER   # dostęp do /dev/ttyUSB*, potem wyloguj się
-```
-
-Windows: instalator *ESP-IDF Tools Installer* (wersja 5.5.2) ze strony Espressif, potem terminal „ESP-IDF 5.5 CMD/PowerShell”. Alternatywnie rozszerzenie ESP-IDF do VS Code.
-
-Sterownik USB-UART: CP210x lub CH340, zależnie od płytki. Linux ma oba w jądrze.
+Konieczny jest sterownik USB-UART: CP210x lub CH340.
 
 **2. Wybierz rolę płytki** w `firmware/main/main_config.h`:
 
@@ -183,42 +167,23 @@ Pozostałe ustawienia:
 - `SENSE_SLOT_MS`: odstęp między nadawaniem w rundzie; krótszy daje więcej pakietów/s.
 - `SENSE_AUTOSTART`: 0 = rundy czekają na komendę `start`.
 
-**3. Zbuduj i wgraj**, osobno dla każdej roli (po zmianie `main_config.h`):
-
-```bash
-cd firmware
-idf.py set-target esp32        # tylko za pierwszym razem
-idf.py build
-idf.py -p /dev/ttyUSB0 flash   # Windows: -p COM3
-idf.py -p /dev/ttyUSB0 monitor # opcjonalnie, podgląd (wyjście: Ctrl+])
-```
-
-`sdkconfig.defaults` jest czytany tylko przy tworzeniu `sdkconfig`. Jeśli `sdkconfig` już istnieje, zmiany w defaults wprowadzicie przez `idf.py menuconfig` albo usuwając `sdkconfig` przed budowaniem. Uwaga: port może trzymać tylko jeden program; przed uruchomieniem analizy zamknijcie `idf.py monitor`.
+**3. Zbuduj i wgraj**, osobno dla każdej roli:
 
 ### 3.3 Analiza (Python)
 
-Wymagany **Python ≥ 3.10** (wymóg aktualnego matplotlib).
-
-```bash
-cd analysis
-python3 -m venv venv
-source venv/bin/activate         # Windows: venv\Scripts\activate
-pip install -r requirements.txt  # numpy, pyserial, matplotlib (+ ich zależności)
-```
-
-Linux: matplotlib potrzebuje okienkowego backendu. Najprościej doinstalować Tk do Pythona systemowego: `sudo apt install python3-tk`. Na Windows Tk jest w instalatorze Pythona.
+Wymagany **Python ≥ 3.10**.
 
 ### 3.4 Uruchomienie
 
 ```bash
-# 1. Tło: pusty, spokojny pokój, ~1–2 min (Ctrl+C kończy)
+# 1. Tło: pusty, spokojny pokój, ~1–2 min (Ctrl+C konczy jako keyboard interrupt)
 python wifi_sense.py live out/tlo_5.csv --start
 
 # 2. Na żywo, z progami z tła (port domyślny /dev/ttyUSB0)
 python wifi_sense.py live out/test_11.csv --start --background out/tlo_5.csv
 python wifi_sense.py live COM3 out/test_11.csv --start --background out/tlo_5.csv --no-go inside
 
-# 3. Odtwarzanie nagrania (bez ESP32), szybciej
+# 3. Odtwarzanie nagrania (bez ESP32)
 python wifi_sense.py replay out/test_11.csv --background out/tlo_5.csv --speed 4
 
 # 4. Tylko sniffer (probe requesty)
@@ -251,7 +216,7 @@ Klawisze w oknie: `i` = osoba jest teraz w środku, `o` = na zewnątrz.
 
 ## 4. Format danych
 
-**Nagranie CSI** (`*.csv`, jeden wiersz = jeden kierunek w jednej rundzie):
+**Nagranie CSI** (`*.csv`):
 
 | Kolumna | Znaczenie |
 |---|---|
@@ -267,115 +232,34 @@ Klawisze w oknie: `i` = osoba jest teraz w środku, `o` = na zewnątrz.
 
 Kolejność podnośnych w `data`: −26…−1, +2…+26.
 
-**Nagranie sniffera:** kolumny `uart_arrival_us`, `rssi`, `frame_hex` (surowa ramka 802.11, bez FCS).
+**Nagranie sniffera:** kolumny `uart_arrival_us`, `rssi`, `frame_hex`.
 
 ---
 
-## 5. Co sprawdziliśmy i odrzuciliśmy
+## 5. Licencje wykorzystanych bibliotek i narzędzi
 
-Te wyniki warto opisać w pracy, bo uzasadniają wybory projektowe. Liczby pochodzą z nagrań w `analysis/out/`.
-
-- **Filtry dolnoprzepustowe i wygładzanie** (po czasie, po podnośnych, filtr Hampela). Przy tym samym poziomie fałszywych alarmów żaden nie poprawił wykrywania; uśrednianie podnośnych pogorszyło je (84 % → 74 %). Szum to kwantyzacja `int8`, rozłożona na całe pasmo. Ruch człowieka przy 2,4 GHz daje zmiany do ~16 Hz, czyli tyle, ile wynosi częstotliwość Nyquista przy ~20 pakietach/s.
-- **Usuwanie „zaszumionych” podnośnych.** Szum był równomierny na wszystkich podnośnych (zysk 1,39 → 1,43, w granicach szumu).
-- **Ręczne skalowanie CSI** (`manu_scale`, `shift`). Szum pakietowy wzrósł ok. 4× (z 1,7–3 % do 3,4–14 %), więc zostajemy przy skalowaniu automatycznym.
-- **Wykrywanie obecności stojącej osoby** (stała referencja pustego pokoju + suma CUSUM [8]). Działało w kontrolowanych warunkach. Wolny dryf otoczenia i osoby w pobliżu (poza strefą) dawały jednak zmiany tego samego rzędu co człowiek w środku trójkąta (5–13 % amplitudy), więc system nie umiał „wygasić” alarmu. Zastąpiliśmy to zliczaniem przekroczeń linii, które w nagraniu bez wejścia do strefy (`test_10`) nie dało ani jednego fałszywego przekroczenia.
-- **Fingerprinting stref** (klasyfikacja położenia uczona na nagraniach [2]) został uznany za zbyt pracochłonny: wymaga kalibracji dla każdej strefy i jest wrażliwy na dryf w kolejnych dniach.
-
----
-
-## 6. Ograniczenia
-
-- **Jedna osoba.** Śledzenie przekroczeń zakłada jedną osobę w obszarze.
-- **Błąd się utrwala.** Pominięte lub dodatkowe przekroczenie zostawia zły stan do czasu ręcznej korekty (`i` / `o`).
-- **Strony linii.** Linie oddzielają tylko „w środku trójkąta” od „za daną linią”. Na zewnątrz trójkąta da się obejść płytkę bez przecinania czegokolwiek.
-- **Wybór boku.** Przy rozstawie 2 m osoba wpływa na wszystkie trzy łącza naraz, więc wybór przekroczonej linii bywa niepewny. Większy rozstaw pomaga.
-- **Utrata HOST-a.** Bez HOST-a (płytki podłączonej do PC) nie przychodzą żadne dane.
-- **Dokładność niezweryfikowana.** Skuteczność wykrywania przekroczeń nie była jeszcze mierzona na nagraniu z pełną listą przekroczeń (każda linia ~10 razy, z notowanymi czasami).
-- **Prywatność.** Adresy MAC i odciski urządzeń to w UE dane osobowe (RODO). Nagrania sniffera zbierajcie tylko w ramach własnych testów, a przed publikacją usuwajcie adresy MAC.
-
----
-
-## 7. Licencje wykorzystanych bibliotek i narzędzi
-
-Wszystkie zależności mają licencje liberalne (permisywne), więc kod projektu może mieć dowolną licencję zgodną z nimi, np. MIT. Wybierzcie ją i dodajcie plik `LICENSE`, bo bez niego domyślnie „wszelkie prawa zastrzeżone”.
-
-Usunięcie **scapy** (GPL-2.0) z parsera sniffera sprawia, że w programie nie ma żadnej zależności na licencji GPL.
-
-### 7.1 Firmware (wkompilowane w program ESP32)
+### 5.1 Firmware
 
 | Składnik | Licencja |
 |---|---|
-| ESP-IDF 5.5.2 (Espressif) | Apache-2.0 |
-| Biblioteki binarne Wi-Fi / PHY / coexistence (esp32-wifi-lib, esp-phy-lib, esp-coex-lib) | Apache-2.0 (forma „Object”) |
-| FreeRTOS (kernel w ESP-IDF) | MIT |
-| lwIP (stos TCP/IP) | BSD-3-Clause |
-| wpa_supplicant (WPA2 w trybie AP/STA) | BSD-3-Clause |
-| Mbed TLS (kryptografia Wi-Fi) | Apache-2.0 |
-| Newlib (biblioteka C) | licencje typu BSD (zbiór, patrz `COPYING.NEWLIB`) |
+| Biblioteki esp32-wifi-lib, esp-phy-lib, esp-coex-lib | Apache-2.0 |
+| FreeRTOS | MIT |
+| lwIP | BSD-3-Clause |
 
 Pełna lista: [ESP-IDF, *Copyrights and Licenses*](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/COPYRIGHT.html).
 
-### 7.2 Narzędzia do budowania (nie trafiają do programu)
 
-| Narzędzie | Licencja |
-|---|---|
-| esptool.py (wgrywanie) | GPL-2.0-or-later |
-| Toolchain Xtensa (GCC) | GPL-3.0-or-later; `libgcc` z *GCC Runtime Library Exception* (można linkować z kodem na dowolnej licencji) |
-| CMake | BSD-3-Clause |
-| Ninja | Apache-2.0 |
-
-### 7.3 Python (analiza)
+### 5.2 Python 
 
 | Pakiet | Do czego | Licencja |
 |---|---|---|
-| CPython ≥ 3.10 (w tym biblioteka standardowa: `csv`, `hashlib`, `zlib`, `threading`…) | interpreter | PSF-2.0 (moduł `zlib`: licencja zlib; `hashlib`: OpenSSL, Apache-2.0) |
+| CPython ≥ 3.10 (biblioteki standardowe) | interpreter | PSF-2.0, OpenSSL, Apache-2.0 |
 | numpy | obliczenia | BSD-3-Clause |
-| matplotlib | wykresy, okno | Matplotlib License (oparta na PSF, zgodna z BSD); dołączone fonty DejaVu: Bitstream Vera License |
+| matplotlib | wykresy, okno | Matplotlib License (PSF)|
 | pyserial | port szeregowy | BSD-3-Clause |
-| contourpy *(zależność matplotlib)* | | BSD-3-Clause |
-| cycler *(zależność matplotlib)* | | BSD-3-Clause |
-| fonttools *(zależność matplotlib)* | | MIT |
-| kiwisolver *(zależność matplotlib)* | | BSD-3-Clause |
-| packaging *(zależność matplotlib)* | | Apache-2.0 OR BSD-2-Clause |
-| pillow *(zależność matplotlib)* | | MIT-CMU |
-| pyparsing *(zależność matplotlib)* | | MIT |
-| python-dateutil *(zależność matplotlib)* | | Apache-2.0 / BSD-3-Clause (podwójna) |
-| six *(zależność python-dateutil)* | | MIT |
-| Tcl/Tk *(backend okna TkAgg na Linuksie)* | | licencja Tcl/Tk (typu BSD) |
-
-Licencje faktycznie zainstalowanych wersji można sprawdzić tak:
-
-```bash
-pip install pip-licenses && pip-licenses --from=mixed
-```
 
 ---
 
-## 8. Literatura
-
-Prace, na których opiera się podejście (podstawy i prace pokrewne):
-
-**Wi-Fi sensing i CSI**
-
-1. M. Youssef, M. Mah, A. Agrawala, „Challenges: Device-free passive localization for wireless environments”, *ACM MobiCom*, 2007. Koncepcja wykrywania ludzi bez noszonego urządzenia.
-2. Y. Ma, G. Zhou, S. Wang, „WiFi Sensing with Channel State Information: A Survey”, *ACM Computing Surveys*, 52(3), 2019. Przegląd metod CSI, w tym fingerprintingu.
-3. A. E. Kosba, A. Saeed, M. Youssef, „RASID: A Robust WLAN Device-free Passive Motion Detection System”, *IEEE PerCom*, 2012 (arXiv:1105.6084). Wykrywanie ruchu jako anomalii względem statystyk pustego pomieszczenia, z aktualizacją profilu.
-4. J. Wilson, N. Patwari, „Radio Tomographic Imaging with Wireless Networks”, *IEEE Transactions on Mobile Computing*, 9(5), 2010. Wykrywanie ludzi przez zmiany na poszczególnych łączach sieci węzłów.
-5. D. Zhang, H. Wang, D. Wu, „Toward Centimeter-Scale Human Activity Sensing with Wi-Fi Signals”, *IEEE Computer*, 50(1), 48–57, 2017. Model stref Fresnela: dlaczego przecięcie linii łącza daje najsilniejszy efekt.
-6. H. Wang, D. Zhang, J. Ma, Y. Wang, Y. Wang, D. Wu, T. Gu, B. Xie, „Human Respiration Detection with Commodity WiFi Devices: Do User Location and Body Orientation Matter?”, *ACM UbiComp*, 2016.
-7. Y. Wang, J. Liu, Y. Chen, M. Gruteser, J. Yang, H. Liu, „E-eyes: Device-free Location-oriented Activity Identification Using Fine-grained WiFi Signatures”, *ACM MobiCom*, 2014. Profile amplitud CSI do rozpoznawania aktywności i miejsca.
-14. W. Wang, A. X. Liu, M. Shahzad, K. Ling, S. Lu, „Understanding and Modeling of WiFi Signal Based Human Activity Recognition” (CARM), *ACM MobiCom*, 2015. Związek prędkości ruchu z częstotliwością zmian CSI (uzasadnienie, dlaczego filtr dolnoprzepustowy usuwa ruch).
-15. D. Halperin, W. Hu, A. Sheth, D. Wetherall, „Tool Release: Gathering 802.11n Traces with Channel State Information”, *ACM SIGCOMM Computer Communication Review*, 41(1), 2011. Pierwsze ogólnodostępne narzędzie do CSI (Intel 5300).
-16. S. M. Hernandez, E. Bulut, „Lightweight and Standalone IoT Based WiFi Sensing for Active Repositioning and Mobility”, *IEEE WoWMoM*, 2020. ESP32 jako tani odbiornik CSI (ESP32-CSI-Tool).
-
-**Filtracja i statystyka**
-
-8. E. S. Page, „Continuous Inspection Schemes”, *Biometrika*, 41(1/2), 1954. Suma CUSUM (wypróbowana do wykrywania obecności).
-9. N. J. Gordon, D. J. Salmond, A. F. M. Smith, „Novel approach to nonlinear/non-Gaussian Bayesian state estimation”, *IEE Proceedings F*, 140(2), 1993. Filtr cząsteczkowy (*bootstrap filter*).
-10. M. S. Arulampalam, S. Maskell, N. Gordon, T. Clapp, „A Tutorial on Particle Filters for Online Nonlinear/Non-Gaussian Bayesian Tracking”, *IEEE Transactions on Signal Processing*, 50(2), 2002.
-11. P. J. Rousseeuw, C. Croux, „Alternatives to the Median Absolute Deviation”, *Journal of the American Statistical Association*, 88(424), 1993. MAD i stała 1,4826.
-
-**Probe requesty i randomizacja MAC**
-
-12. M. Vanhoef, C. Matte, M. Cunche, L. S. Cardoso, F. Piessens, „Why MAC Address Randomization is not Enough: An Analysis of Wi-Fi Network Discovery Mechanisms”, *ACM AsiaCCS*, 2016. Odciski z elementów informacyjnych probe requestów.
-13. J. Martin, T. Mayberry, C. Donahue, L. Foppe, L. Brown, C. Riggins, E. C. Rye, D. Brown, „A Study of MAC Address Randomization in Mobile Devices and When it Fails”, *Proceedings on Privacy Enhancing Technologies (PoPETs)*, 2017(4).
+## 6. Literatura
+Tonini, E. (2024) “Statistical Analysis to Support CSI-Based Sensing Methods,” arXiv [cs.NI] [Preprint]. Available at: http://arxiv.org/abs/2411.03203
+Yang, Z. et al. (2022) “Hands-on Wireless Sensing with Wi-Fi: A Tutorial,” arXiv [eess.SP] [Preprint]. Available at: http://arxiv.org/abs/2206.09532
