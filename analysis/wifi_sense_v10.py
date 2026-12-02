@@ -2,7 +2,7 @@
 """Wi-Fi sensing in one program: record CSI from the HOST ESP32, filter it,
 and show it live.
 
-Live (ESP32 connected to the PC):
+Live (ESP32 connected to the PC), opens the plots and the zone map window:
     python wifi_sense.py live recording.csv --start --background tlo.csv
     python wifi_sense.py live COM3 recording.csv --start --sniff --background tlo.csv
     (without a port: /dev/ttyUSB0)
@@ -39,34 +39,45 @@ What it does:
      The title says MOTION when any side moves, plus the side that changed
      most. That side is only a hint: one person near the ESPs changes all
      three links (see tlo_4).
-  6. Presence (also of a person standing still), once a second:
-     - Each direction's average shape of the last 12 s is compared with an
-       empty-room reference (from --background, or the first --baseline
-       seconds). The deviation is expressed in "calm spreads" (0 = empty).
-     - The reference follows slow drift (temperature, humidity) at most
-       --slew per second, and not while something moves. A moved chair
-       therefore fades out after a few minutes - and so does a person who
-       stands still that long.
-     - A CUSUM per side adds up what exceeds PRESENCE_ALLOWANCE (each step
-       capped), so small but lasting deviations are caught and single
-       spikes are not. Presence: on at PRESENCE_ON, off below PRESENCE_OFF.
-     - Zone: one strong side -> near that line, two -> near the ESP they
-       share, three -> inside the triangle.
-     - Press 'e' in the window when the room is empty to re-learn the
-       empty room from the last 20 s (do it whenever furniture moved or
-       the background file is old).
-     - --auto-empty SECONDS does the same automatically, but only half way:
-       once the last SECONDS had no motion and every side's deviation stayed
-       steady (within AUTO_STEADY), the empty room moves AUTO_BLEND towards
-       the last 20 s. Then it waits another SECONDS. Handles a moved chair; a person sitting very still
-       for that long is partly absorbed too, so keep it long (300+ s).
-  8. Packet noise (how much consecutive packets differ) is printed for the
-     background/baseline and in the 10 s report. Good data: ~2-3 %. Above
-     4 % a person hardly stands out (motion thresholds get high, presence
-     never settles): fix the CSI settings or the setup first.
-  7. Every 10 s the console prints packets/s, median signal level and peak
-     per direction. Rounding noise is ~0.3 / level per packet (level 20 ->
-     1.5 %), so use this to check firmware changes (slot, CSI scaling).
+  6. Line crossings, assuming ONE person (no presence integrals):
+     - A crossing is a short time in which one side's score is at least
+       CROSS_MIN_PEAK x its threshold and CROSS_DOMINANCE x the second
+       strongest side (smoothed over 0.6 s). Bursts in which no side clearly
+       wins are not counted. The same line is not counted twice within 2 s.
+     - Each line separates the triangle from the area beyond it, so every
+       crossing toggles inside <-> outside. Leaving through line s means
+       "beyond line s". Outside, the three areas are not closed off (one can
+       walk around an ESP without crossing anything), so only "inside the
+       triangle" and "which line was used" are certain.
+     - --no-go chooses the alarm areas: inside (default) and/or 0, 1, 2 for
+       the area beyond that line. --start-inside if the person starts inside.
+     - A missed or extra crossing leaves the wrong state until corrected:
+       press 'i' (person is inside now) or 'o' (outside now) in the plot
+       window.
+     - The console prints every crossing; the crossings panel marks them.
+  7. Every 10 s the console prints packets/s, median signal level, peak and
+     packet noise per direction. Rounding noise is ~0.3 / level per packet
+     (level 20 -> 1.5 %), so use this to check firmware changes.
+  8. Packet noise (how much consecutive packets differ) is also printed for
+     the background/baseline. Good data: ~2-3 %. Above NOISY_PACKET_PCT a
+     person hardly stands out: fix the CSI settings or the setup first.
+  9. Zone map, right of the plots in the same window (HOST at the bottom,
+     NODE_1 left, NODE_2 right): line in its side colour = motion there,
+     thick with a glow = just crossed, amber
+     dot and area = where the person is, red = person in a no-go area
+     (hatched), red ring = ESP lost; below it the last crossings in order.
+     --no-map shows the plots only.
+ 10. A lost ESP does not stop the rest:
+     - a direction without packets for LOST_AFTER_S (3 s) is lost; a side
+       with both directions lost is switched off (no motion, no crossings,
+       dashed grey in the zone map) and its filter starts fresh when it is
+       back; an ESP with all its directions lost is reported as LOST;
+     - a side with one direction left is scored with that direction alone;
+     - the heatmap switches to another direction while its own is lost;
+     - an ESP that was off while the thresholds were learned gets its
+       thresholds from its first --baseline seconds after it joins (keep
+       the room calm then).
+     The HOST is the one connected to the PC, so without it nothing arrives.
 
 Close the window or press Ctrl+C to stop.
 """
@@ -81,6 +92,7 @@ from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
+
 
 
 # ---------------------------------------------------------------------------
@@ -108,24 +120,20 @@ MOTION_OFF = 0.30        # Hysteresis: "motion" ends below this P(motion)
                          # (it starts above SideFilter.THRESHOLD = 0.55)
 LINE_BIN_S = 0.25        # Line plots: median per 0.25 s
 REFRESH_S = 0.5          # Redraw interval
+LOST_AFTER_S = 3.0       # A direction without packets for this long counts as lost
 QUALITY_EVERY_S = 10.0   # Print packets/s and signal level per direction this often
 
-# Presence (also a person standing still): deviation from an empty-room
-# reference, collected over time with a CUSUM.
-PRESENCE_STEP_S = 1.0    # One presence step per second
-PRESENCE_AVG_S = 12.0    # Average packets over 12 s to suppress short spikes
-PRESENCE_ALLOWANCE = 4.0 # CUSUM: deviation (in calm spreads) that counts as nothing
-PRESENCE_CAP = 8.0       # CUSUM: one step adds at most this much (no single spike decides)
-PRESENCE_MAX = 24.0      # CUSUM: upper limit, keeping a false onset from staying visible
-PRESENCE_ON = 18.0       # Presence switches on at this sum ...
-PRESENCE_OFF = 6.0       # ... and off below this (hysteresis)
-PRESENCE_STRONG = 0.55   # Zone: sides with at least 55% of the strongest deviation count
-RELEARN_S = 10.0         # Key "e": re-learn the empty room from the last 10 s
-AUTO_STEADY = 3.0        # --auto-empty: each side's deviation may vary at most this
-                         # much (5th-95th percentile, in calm spreads) during the calm time
-AUTO_BLEND = 0.8         # --auto-empty: move the reference this far towards the new one
-                         # (0.5 = half way, so one wrong refresh is not the whole story)
-NEAR_LIMIT_AMP = 100     # Amplitude this high means a value close to the int8 limit (127)
+# Line crossings (one person): a crossing is a short time in which one side
+# of the triangle changes clearly more than the other two.
+CROSS_MIN_PEAK = 1.5     # The side's score must reach 1.5 x its threshold ...
+CROSS_DOMINANCE = 1.5    # ... and 1.5 x the second strongest side
+CROSS_SMOOTH_STEPS = 3   # Median of the last 3 steps (0.6 s) against single spikes
+CROSS_SAME_DEAD_S = 2.0  # The same line is not counted again within 2 s
+CROSS_ANY_DEAD_S = 0.6   # Any line: at most one crossing per 0.6 s
+CROSS_FLASH_S = 2.0      # Zone map: a crossed line stays highlighted this long
+CROSS_HISTORY = 8        # Zone map: how many recent crossings are listed
+
+NEAR_LIMIT_AMP = 120     # Amplitude this high means a value close to the int8 limit (127)
 NOISY_PACKET_PCT = 5.0   # Packet noise above this (% of amplitude) is reported as too noisy.
                          # Good data (tlo_4): 1.7-3 %. test_6/7: 3.4-14 %.
 
@@ -362,76 +370,6 @@ def side_thresholds_from_rows(rows, reference_s, margin):
     return thresholds
 
 
-# ---------------------------------------------------------------------------
-# Presence: slow empty-room reference + CUSUM
-# ---------------------------------------------------------------------------
-
-def average_shape(times, shapes, end):
-    """Mean shape of one direction's packets in [end - PRESENCE_AVG_S, end).
-    None if there are too few packets."""
-    in_window = (times >= end - PRESENCE_AVG_S) & (times < end)
-    if in_window.sum() < MIN_REFERENCE_SHAPES:
-        return None
-    return shapes[in_window].mean(axis=0)
-
-
-def empty_room_from_shapes(times, shapes):
-    """Empty-room reference of one direction, from packets of the empty room.
-
-    Returns [reference shape, calm level, calm spread] or None.
-    The calm level and spread describe the deviation of a 12 s average from
-    the reference while the room is empty, so a later deviation can be
-    expressed in "calm spreads" (like a z-score)."""
-    reference = np.median(shapes, axis=0)
-    deviations = []
-    end = times.min() + PRESENCE_AVG_S
-    while end <= times.max():
-        average = average_shape(times, shapes, end)
-        if average is not None:
-            deviations.append(np.mean(np.abs(average - reference)))
-        end += PRESENCE_STEP_S
-    if len(deviations) < 5:
-        return None
-
-    deviations = np.array(deviations)
-    level = np.median(deviations)
-    spread = 1.4826 * np.median(np.abs(deviations - level))
-    spread = max(spread, 0.1 * level, 1e-6)
-    return [reference, level, spread]
-
-
-def empty_room_from_rows(rows):
-    """Empty-room references of all directions, from rows (time_s, link, amplitude)."""
-    result = {}
-    for link in range(len(PAIRS)):
-        mine = [(t, normalized(a)) for t, l, a in rows if l == link]
-        if len(mine) < MIN_REFERENCE_SHAPES * 3:
-            continue
-        times = np.array([t for t, _ in mine])
-        shapes = np.stack([s for _, s in mine])
-        empty = empty_room_from_shapes(times, shapes)
-        if empty is not None:
-            result[link] = empty
-    return result
-
-
-def empty_room_from_recent(packet_times, packet_shapes, newest):
-    """Empty-room references from the packets of the last RELEARN_S seconds.
-    packet_times, packet_shapes: the per-direction lists kept by run()."""
-    result = {}
-    for link in packet_times:
-        times = np.array(packet_times[link])
-        if len(times) == 0:
-            continue
-        recent = times >= newest - RELEARN_S
-        if recent.sum() < MIN_REFERENCE_SHAPES:
-            continue
-        empty = empty_room_from_shapes(times[recent], np.stack(packet_shapes[link])[recent])
-        if empty is not None:
-            result[link] = empty
-    return result
-
-
 def packet_noise_pct(shapes):
     """Fast noise of one direction in % of amplitude: how much consecutive
     packets differ (median of the mean absolute difference, divided by
@@ -457,26 +395,117 @@ def report_noise(rows, where):
         print(f"  {ROLES[a]:>6} -> {ROLES[b]:<6} {noise:5.1f}{warning}", flush=True)
 
 
-def presence_zone(present, strengths):
-    """Turns the per-side presence into a rough zone.
+def lost_nodes_from(lost_links):
+    """ESPs all of whose directions are lost. When all six directions are
+    lost, no single ESP is blamed (then simply nothing arrives)."""
+    if len(lost_links) == len(PAIRS):
+        return []
+    nodes = []
+    for node in range(len(ROLES)):
+        mine = [PAIRS.index(pair) for pair in PAIRS if node in pair]
+        if all(link in lost_links for link in mine):
+            nodes.append(node)
+    return nodes
 
-    Only sides that are present and at least PRESENCE_STRONG x the strongest
-    one count: 1 side -> near that line, 2 sides -> near the ESP they share,
-    3 sides -> inside the triangle."""
-    sides = [s for s in range(len(SIDES)) if present[s] and np.isfinite(strengths[s])]
-    if not sides:
-        return "empty"
-    top = max(strengths[s] for s in sides)
-    strong = [s for s in sides if strengths[s] >= PRESENCE_STRONG * top]
 
-    if len(strong) == 1:
-        return "near the line " + side_name(SIDES[strong[0]])
-    if len(strong) == 3:
-        return "inside the triangle"
-    roles_a = set(SIDES[strong[0]][0])
-    roles_b = set(SIDES[strong[1]][0])
-    shared = (roles_a & roles_b).pop()
-    return "near " + ROLES[shared]
+class CrossingDetector:
+    """Finds line crossings in the per-side motion scores.
+
+    Every 200 ms step gets the score / threshold of each side. A side
+    "dominates" when its (smoothed) value is at least CROSS_MIN_PEAK and at
+    least CROSS_DOMINANCE x the second strongest side. A run of steps in
+    which the same side dominates is one crossing candidate; it is reported
+    when the run ends, with the time of its peak. Runs on the same line
+    within CROSS_SAME_DEAD_S, or any line within CROSS_ANY_DEAD_S, are
+    dropped (one crossing seen twice)."""
+
+    def __init__(self):
+        self.recent = []          # Last CROSS_SMOOTH_STEPS ratio rows
+        self.run = None           # Current run: {"side", "peak", "time", "second"}
+        self.last_time = -1e9     # Last reported crossing, any line
+        self.last_side_time = [-1e9] * len(SIDES)
+        self.smoothed = [np.nan] * len(SIDES)
+
+    def step(self, t, ratios):
+        """t: step time, ratios: 3 values (NaN = no data). Returns a finished
+        crossing as (time, side, peak, second) or None."""
+        row = np.array([0.0 if not np.isfinite(r) else r for r in ratios])
+        self.recent.append(row)
+        self.recent = self.recent[-CROSS_SMOOTH_STEPS:]
+        smooth = np.median(np.array(self.recent), axis=0)
+        self.smoothed = list(smooth)
+
+        order = np.argsort(smooth)[::-1]
+        best, second = int(order[0]), int(order[1])
+        dominates = smooth[best] >= CROSS_MIN_PEAK and \
+            smooth[best] >= CROSS_DOMINANCE * max(smooth[second], 1e-6)
+
+        finished = None
+        if dominates and self.run is not None and self.run["side"] == best:
+            # Same run goes on: remember its peak.
+            if smooth[best] > self.run["peak"]:
+                self.run.update(peak=smooth[best], time=t, second=smooth[second])
+            return None
+        if self.run is not None:
+            finished = self.run
+            self.run = None
+        if dominates:
+            self.run = {"side": best, "peak": smooth[best], "time": t, "second": smooth[second]}
+
+        if finished is None:
+            return None
+        side = finished["side"]
+        if finished["time"] - self.last_side_time[side] < CROSS_SAME_DEAD_S:
+            return None
+        if finished["time"] - self.last_time < CROSS_ANY_DEAD_S:
+            return None
+        self.last_time = finished["time"]
+        self.last_side_time[side] = finished["time"]
+        return finished["time"], side, finished["peak"], finished["second"]
+
+
+# Where the person can be. Each line separates the triangle from the area
+# beyond that line; outside, the three areas are not closed off from each
+# other (one can walk around an ESP), so "beyond line s" only means "left
+# the triangle through line s".
+REGION_NAMES = {"inside": "inside the triangle", "outside": "outside",
+                0: "beyond " + side_name(SIDES[0]), 1: "beyond " + side_name(SIDES[1]),
+                2: "beyond " + side_name(SIDES[2])}
+
+
+class Tripwire:
+    """Tracks one person by the lines they cross.
+
+    region: "inside", "outside" (not known where) or a side index s (left
+    the triangle through line s). Every crossing toggles inside/outside.
+    no_go: set of regions that raise the alarm ("inside" and/or side indexes)."""
+
+    def __init__(self, no_go, start_inside=False):
+        self.no_go = no_go
+        self.region = "inside" if start_inside else "outside"
+        self.counts = [0] * len(SIDES)
+        self.history = []        # (time, side, "in"/"out"), newest last
+
+    def cross(self, t, side):
+        self.counts[side] += 1
+        if self.region == "inside":
+            self.region = side
+            direction = "out"
+        else:
+            self.region = "inside"
+            direction = "in"
+        self.history.append((t, side, direction))
+        self.history = self.history[-CROSS_HISTORY:]
+        return direction
+
+    def alarm(self):
+        return self.region in self.no_go
+
+    def set_region(self, region):
+        """Manual correction (keys 'i' and 'o' in the plot window)."""
+        self.region = region
+
+
 
 
 def read_csv_rows(path):
@@ -590,7 +619,12 @@ def replay_worker(rows, items, stop, speed):
 # ---------------------------------------------------------------------------
 
 def binned_median(times, values, start, end, width):
-    """Median per bin of `width` seconds. Empty bins are NaN (shown as gaps)."""
+    """Median per bin of `width` seconds. Empty bins are NaN (shown as gaps).
+
+    The bin edges sit on a fixed grid (multiples of `width`), not at `start`:
+    `start` moves with every redraw, and bins that move with it would put a
+    packet into a different bin each time - the past would keep changing."""
+    start = np.floor(start / width) * width
     edges = np.arange(start, end + width, width)
     centers = edges[:-1] + width / 2
     out = np.full(len(centers), np.nan)
@@ -606,7 +640,9 @@ def binned_median(times, values, start, end, width):
 
 
 def binned_median_rows(times, matrix, start, end, width):
-    """Same as binned_median, for one row of values per packet."""
+    """Same as binned_median (same fixed grid), for one row of values per
+    packet. Returns (rows, first edge, last edge)."""
+    start = np.floor(start / width) * width
     edges = np.arange(start, end + width, width)
     out = np.full((len(edges) - 1, matrix.shape[1]), np.nan)
     index = np.floor((np.asarray(times) - start) / width).astype(int)
@@ -614,7 +650,7 @@ def binned_median_rows(times, matrix, start, end, width):
         in_bin = matrix[index == b]
         if len(in_bin) > 0:
             out[b] = np.median(in_bin, axis=0)
-    return out
+    return out, edges[0], edges[-1]
 
 
 def style_axis(ax):
@@ -623,9 +659,23 @@ def style_axis(ax):
         ax.spines[spine].set_visible(False)
 
 
-def setup_figure(heat_name, title, combined):
-    fig, axes = plt.subplots(6, 1, figsize=(10, 13), sharex=True,
-                             gridspec_kw={"height_ratios": [1, 1, 1, 1, 1, 1.3]})
+def setup_figure(heat_name, title, combined, with_map):
+    """Plots in a column on the left; with_map: the zone map on the right,
+    over the full height."""
+    if with_map:
+        fig = plt.figure(figsize=(18, 13))
+        grid = fig.add_gridspec(6, 2, width_ratios=[1.35, 1], wspace=0.08,
+                                height_ratios=[1, 1, 1, 1, 1, 1.3])
+    else:
+        fig = plt.figure(figsize=(10, 13))
+        grid = fig.add_gridspec(6, 1, height_ratios=[1, 1, 1, 1, 1, 1.3])
+    axes = [fig.add_subplot(grid[0, 0])]
+    for row in range(1, 6):
+        axes.append(fig.add_subplot(grid[row, 0], sharex=axes[0]))
+    for ax in axes[:-1]:
+        ax.tick_params(labelbottom=False)
+    map_ax = fig.add_subplot(grid[0:4, 1]) if with_map else None
+    info_ax = fig.add_subplot(grid[4:6, 1]) if with_map else None
     fig.canvas.manager.set_window_title(title)
 
     direction_lines = {}
@@ -661,21 +711,21 @@ def setup_figure(heat_name, title, combined):
     prob_ax.legend(loc="upper left", frameon=False, fontsize=9, ncol=3)
     style_axis(prob_ax)
 
-    presence_ax = axes[4]
-    presence_lines = []
+    cross_ax = axes[4]
+    cross_lines = []
     for side, color, style in zip(SIDES, SIDE_COLORS, SIDE_STYLES):
-        line, = presence_ax.plot([], [], color=color, linestyle=style, linewidth=2, label=side_name(side))
-        presence_lines.append(line)
-    presence_ax.axhline(PRESENCE_ALLOWANCE, color=TEXT2, linestyle=(0, (1, 3)), linewidth=1)
-    presence_ax.text(0.995, PRESENCE_ALLOWANCE, " counts as nothing below",
-                     transform=presence_ax.get_yaxis_transform(),
-                     ha="right", va="bottom", fontsize=8, color=TEXT2)
-    presence_ax.set_ylim(0, 24)
-    presence_ax.set_title("Presence: deviation from the empty room per side (12 s average, in calm spreads)",
-                          loc="left", color=TEXT, fontsize=10)
-    presence_ax.set_ylabel("deviation")
-    presence_ax.legend(loc="upper left", frameon=False, fontsize=9, ncol=3)
-    style_axis(presence_ax)
+        line, = cross_ax.plot([], [], color=color, linestyle=style, linewidth=2, label=side_name(side))
+        cross_lines.append(line)
+    cross_ax.axhline(CROSS_MIN_PEAK, color=TEXT2, linestyle=(0, (1, 3)), linewidth=1)
+    cross_ax.text(0.995, CROSS_MIN_PEAK, " crossing needs this",
+                  transform=cross_ax.get_yaxis_transform(),
+                  ha="right", va="bottom", fontsize=8, color=TEXT2)
+    cross_ax.set_ylim(0, 4)
+    cross_ax.set_title("Line crossings: score / threshold per side (smoothed); markers = counted crossings",
+                       loc="left", color=TEXT, fontsize=10)
+    cross_ax.set_ylabel("× threshold")
+    cross_ax.legend(loc="upper left", frameon=False, fontsize=9, ncol=3)
+    style_axis(cross_ax)
 
     heat_ax = axes[5]
     heat = heat_ax.imshow(np.full((51, 2), np.nan), aspect="auto", origin="lower",
@@ -689,8 +739,234 @@ def setup_figure(heat_name, title, combined):
     heat_ax.set_xlabel("seconds before the newest packet")
 
     fig.suptitle("Waiting for data…", x=0.01, ha="left", color=TEXT, fontsize=12)
-    fig.tight_layout(rect=(0, 0, 0.95, 0.97))
-    return fig, axes, direction_lines, combined_lines, side_lines, presence_lines, heat
+    if with_map:
+        # The map axes keeps its own (equal) aspect; tight_layout would fight it.
+        fig.subplots_adjust(left=0.05, right=0.985, top=0.93, bottom=0.04, hspace=0.5)
+    else:
+        fig.tight_layout(rect=(0, 0, 0.95, 0.97))
+    return fig, axes, direction_lines, combined_lines, side_lines, cross_lines, heat, (map_ax, info_ax)
+
+
+# ---------------------------------------------------------------------------
+# Zone map (drawn in the same window, right of the plots)
+# ---------------------------------------------------------------------------
+
+# ESP positions on the map: HOST at the bottom, NODE_1 left, NODE_2 right
+# (equilateral triangle, side 2).
+MAP_POSITIONS = {0: (0.0, -1.18), 1: (-1.0, 0.55), 2: (1.0, 0.55)}
+MAP_DEPTH = 0.85                 # How far the "beyond the line" areas reach
+
+MAP_AREA = "#f3f4f6"             # Area, nothing there
+MAP_AREA_EDGE = "#d1d5db"
+MAP_PERSON = "#fde9c4"           # Area where the person is
+MAP_PERSON_DOT = "#e8930c"
+MAP_ALARM = "#fcd4d4"            # Person in a no-go area
+MAP_RED = "#d62828"              # Alarm, no-go outline, lost ESP
+MAP_LINE_IDLE = "#9ca3af"
+MAP_LINE_LOST = "#d1d5db"
+MAP_NOGO_HATCH = "#f2b8b8"        # Hatching of no-go areas
+
+
+class ZoneMap:
+    """The triangle seen from above (map_ax) and a text panel (info_ax).
+
+    Shows per line: motion (line in its side colour), a fresh crossing
+    (thick line with a glow), "no packets" when lost; per area: where the
+    person is (amber dot and fill), no-go areas (red hatching) and the alarm
+    (red); lost ESPs (red ring); the last crossings in order."""
+
+    def __init__(self, ax, info_ax):
+        self.ax = ax
+        ax.set_aspect("equal")
+        ax.axis("off")
+        ax.set_xlim(-2.0, 2.0)
+        ax.set_ylim(-2.05, 1.85)
+        info_ax.axis("off")
+
+        corners = {node: np.array(xy) for node, xy in MAP_POSITIONS.items()}
+        center = sum(corners.values()) / 3
+
+        # Areas: the triangle and one strip beyond each line.
+        self.areas = {}
+        self.area_centers = {}
+        triangle = [corners[0], corners[1], corners[2]]
+        self.areas["inside"] = plt.Polygon(triangle, closed=True, facecolor=MAP_AREA,
+                                           edgecolor="none", zorder=1)
+        self.area_centers["inside"] = center
+        self.edge_points = []
+        self.outward = []
+        for s, side in enumerate(SIDES):
+            (a, b), _ = side
+            p, q = corners[a], corners[b]
+            normal = np.array([-(q - p)[1], (q - p)[0]])
+            normal = normal / np.linalg.norm(normal)
+            if np.dot(normal, (p + q) / 2 - center) < 0:
+                normal = -normal            # point away from the triangle
+            strip = [p, q, q + MAP_DEPTH * normal, p + MAP_DEPTH * normal]
+            self.areas[s] = plt.Polygon(strip, closed=True, facecolor=MAP_AREA,
+                                        edgecolor="none", zorder=1)
+            self.area_centers[s] = (p + q) / 2 + 0.55 * MAP_DEPTH * normal
+            self.edge_points.append((p, q))
+            self.outward.append(normal)
+        for patch in self.areas.values():
+            ax.add_patch(patch)
+
+        # No-go hatching, shown only for no-go areas.
+        self.nogo = {}
+        for key, patch in self.areas.items():
+            hatching = plt.Polygon(patch.get_xy(), closed=True, facecolor="none",
+                                   edgecolor=MAP_NOGO_HATCH, hatch="///", linewidth=0,
+                                   visible=False, zorder=2)
+            ax.add_patch(hatching)
+            self.nogo[key] = hatching
+
+        # Area names.
+        self.area_labels = {}
+        for key, (x, y) in self.area_centers.items():
+            if key == "inside":
+                x, y = x, y + 0.36
+            else:
+                p, q = self.edge_points[key]
+                x, y = (p + q) / 2 + 0.85 * MAP_DEPTH * self.outward[key]
+            self.area_labels[key] = ax.text(x, y, "", ha="center", va="center", fontsize=9,
+                                            color=TEXT2, zorder=3)
+
+        # Lines: glow (for fresh crossings) under the line itself.
+        self.glows = []
+        self.lines = []
+        self.counts = []
+        for s, (p, q) in enumerate(self.edge_points):
+            glow, = ax.plot([p[0], q[0]], [p[1], q[1]], color=SIDE_COLORS[s], linewidth=18,
+                            alpha=0.25, solid_capstyle="round", visible=False, zorder=4)
+            line, = ax.plot([p[0], q[0]], [p[1], q[1]], color=MAP_LINE_IDLE, linewidth=3,
+                            solid_capstyle="round", zorder=5)
+            middle = (p + q) / 2 + 0.24 * self.outward[s]
+            count = ax.text(middle[0], middle[1], "no packets", ha="center", va="center",
+                            fontsize=13, fontweight="bold", color=MAP_RED, zorder=6, visible=False,
+                            bbox={"boxstyle": "round,pad=0.25", "facecolor": "white",
+                                  "edgecolor": SIDE_COLORS[s], "linewidth": 1.5})
+            self.glows.append(glow)
+            self.lines.append(line)
+            self.counts.append(count)
+
+        # ESPs.
+        self.nodes = []
+        self.node_labels = []
+        label_offsets = {0: (0, -0.3), 1: (-0.12, 0.28), 2: (0.12, 0.28)}
+        for node, (x, y) in MAP_POSITIONS.items():
+            circle = plt.Circle((x, y), 0.12, facecolor="white", edgecolor=TEXT,
+                                linewidth=2.5, zorder=7)
+            ax.add_patch(circle)
+            dx, dy = label_offsets[node]
+            label = ax.text(x + dx, y + dy, ROLES[node], ha="center", va="center", fontsize=11,
+                            fontweight="bold", color=TEXT, zorder=7)
+            self.nodes.append(circle)
+            self.node_labels.append(label)
+
+        # The person, the headline and the list of recent crossings.
+        self.person, = ax.plot([], [], marker="o", markersize=16, color=MAP_PERSON_DOT,
+                               markeredgecolor="white", markeredgewidth=2.5, zorder=8)
+        self.headline = ax.text(0, 1.72, "Waiting for data…", ha="center", va="center",
+                                fontsize=16, fontweight="bold", color=TEXT, zorder=9)
+
+        # Text panel: recent crossings and a key to the map.
+        self.history = info_ax.text(0.04, 0.98, "", ha="left", va="top", fontsize=10,
+                                    color=TEXT, family="monospace", linespacing=1.55,
+                                    transform=info_ax.transAxes)
+        key_items = [
+            ("■", MAP_PERSON_DOT, "person is here"),
+            ("■", MAP_RED, "person in a no-go area (alarm)"),
+            ("▨", MAP_NOGO_HATCH, "no-go area (--no-go)"),
+            ("━", SIDE_COLORS[0], "line in colour: motion on that side"),
+            ("━", SIDE_COLORS[1], "thick with a glow: just crossed"),
+            ("○", MAP_RED, "red ring: ESP lost"),
+        ]
+        for row, (mark, color, text) in enumerate(key_items):
+            y = 0.30 - row * 0.065
+            info_ax.text(0.04, y, mark, color=color, fontsize=12, va="center",
+                         transform=info_ax.transAxes)
+            info_ax.text(0.09, y, text, color=TEXT2, fontsize=9, va="center",
+                         transform=info_ax.transAxes)
+
+    def update(self, motion, probs, lost_sides, lost_nodes, tripwire, now, learning_left=None):
+        """Redraws everything from the current state. learning_left: seconds
+        until the thresholds are learned (None when done)."""
+        # Areas: no-go outlines, person, alarm.
+        for key, patch in self.areas.items():
+            self.nogo[key].set_visible(key in tripwire.no_go)
+            here = learning_left is None and key == tripwire.region
+            if here and tripwire.alarm():
+                patch.set_facecolor(MAP_ALARM)
+            elif here:
+                patch.set_facecolor(MAP_PERSON)
+            else:
+                patch.set_facecolor(MAP_AREA)
+            label = "inside" if key == "inside" else "beyond"
+            if key in tripwire.no_go:
+                label += " · NO-GO"
+            self.area_labels[key].set_text(label)
+            self.area_labels[key].set_color(MAP_RED if key in tripwire.no_go else TEXT2)
+
+        if learning_left is None and tripwire.region in self.area_centers:
+            x, y = self.area_centers[tripwire.region]
+            self.person.set_data([x], [y])
+        else:
+            self.person.set_data([], [])
+
+        # Lines: lost (dashed), fresh crossing (glow), motion (side colour).
+        fresh = set()
+        for t, side, direction in tripwire.history:
+            if now - t <= CROSS_FLASH_S:
+                fresh.add(side)
+        for s in range(len(SIDES)):
+            line = self.lines[s]
+            if lost_sides[s]:
+                line.set_color(MAP_LINE_LOST)
+                line.set_linestyle((0, (4, 3)))
+                line.set_linewidth(3)
+                self.glows[s].set_visible(False)
+            else:
+                line.set_linestyle("-")
+                if s in fresh:
+                    line.set_color(SIDE_COLORS[s])
+                    line.set_linewidth(8)
+                elif motion[s]:
+                    line.set_color(SIDE_COLORS[s])
+                    line.set_linewidth(5)
+                else:
+                    line.set_color(MAP_LINE_IDLE)
+                    line.set_linewidth(3)
+                self.glows[s].set_visible(s in fresh)
+            # The label next to a line is only shown for a lost line.
+            self.counts[s].set_visible(lost_sides[s])
+
+        # ESPs: red ring when lost.
+        for node, circle in enumerate(self.nodes):
+            lost = node in lost_nodes
+            circle.set_edgecolor(MAP_RED if lost else TEXT)
+            self.node_labels[node].set_text(ROLES[node] + (" (lost)" if lost else ""))
+            self.node_labels[node].set_color(MAP_RED if lost else TEXT)
+
+        # Headline.
+        if learning_left is not None:
+            self.headline.set_text(f"Learning the calm room… {max(learning_left, 0):.0f} s")
+            self.headline.set_color(TEXT2)
+        elif tripwire.alarm():
+            self.headline.set_text("ALARM: person in a no-go area")
+            self.headline.set_color(MAP_RED)
+        else:
+            self.headline.set_text("Person: " + REGION_NAMES[tripwire.region])
+            self.headline.set_color(TEXT)
+
+        # Recent crossings, newest at the bottom.
+        lines = ["Last crossings:"]
+        if not tripwire.history:
+            lines.append("  none yet")
+        for t, side, direction in tripwire.history[-6:]:
+            ago = now - t
+            word = "in " if direction == "in" else "out"
+            lines.append(f"  {ago:5.1f} s ago  {word}  {side_name(SIDES[side])}")
+        self.history.set_text("\n".join(lines))
 
 
 # ---------------------------------------------------------------------------
@@ -722,11 +998,6 @@ def run(args, items, stop, title):
         report_noise(background, args.background.name)
         print(f"Thresholds from {args.background}: {len(thresholds)}/6 directions, "
               f"{len(side_thresholds)}/3 sides", flush=True)
-        empty_room = empty_room_from_rows(background)
-        print(f"Empty room from {args.background}: {len(empty_room)}/6 directions. If it was not "
-              "recorded right before, press 'e' in the window once the room is empty.", flush=True)
-    else:
-        empty_room = {}
     baseline_rows = []
     baseline_done = bool(args.background)
 
@@ -739,7 +1010,7 @@ def run(args, items, stop, title):
 
     # Recent packets per direction: (time, normalized shape). As many seconds
     # as one score needs, or as re-learning the empty room needs.
-    keep_s = max(args.reference + REFERENCE_GAP_S + SCORE_WINDOW_S, RELEARN_S) + 1
+    keep_s = args.reference + REFERENCE_GAP_S + SCORE_WINDOW_S + 1
     packet_times = {link: [] for link in links}
     packet_shapes = {link: [] for link in links}
 
@@ -748,8 +1019,23 @@ def run(args, items, stop, title):
     change_values = {link: [] for link in links}
     combined_times = [[] for _ in SIDES]
     combined_values = [[] for _ in SIDES]
-    heat_times, heat_rows = [], []
+    # Heatmap data of every direction, so it can switch when one is lost.
+    heat_times = {link: [] for link in links}
+    heat_rows = {link: [] for link in links}
+    shown_heat_link = heat_link
     filters = [SideFilter(seed=i) for i in range(len(SIDES))]
+    last_prob = [np.nan] * len(SIDES)
+
+    # Lost ESPs: a direction without packets for LOST_AFTER_S is lost.
+    last_packet = {link: None for link in links}
+    lost_links = set()
+    lost_sides = [False] * len(SIDES)
+    lost_nodes = []
+
+    # Directions that had no data while the thresholds were learned (an ESP
+    # that was off then): learned later from their first --baseline seconds.
+    late_rows = []
+    late_start = None
     motion = [False] * len(SIDES)               # After hysteresis
     prob_times = [[] for _ in SIDES]
     prob_values = [[] for _ in SIDES]
@@ -763,16 +1049,22 @@ def run(args, items, stop, title):
     next_quality = None
     last_ratios = {}
 
-    # Presence state per side.
-    presence_sum = [0.0] * len(SIDES)           # CUSUM
-    present = [False] * len(SIDES)              # After hysteresis
-    presence_times = [[] for _ in SIDES]
-    presence_values = [[] for _ in SIDES]
-    last_presence = [np.nan] * len(SIDES)
-    zone = "empty"
-    next_presence = None    # End time of the next presence step
-    relearn = [False]       # Set by the 'e' key (a list, so the key handler can change it)
-    calm_values = [[] for _ in SIDES]   # --auto-empty: deviations since the last motion
+    # Line crossings (one person).
+    no_go = set()
+    for part in args.no_go.split(","):
+        part = part.strip()
+        if part == "inside":
+            no_go.add("inside")
+        elif part in ("0", "1", "2"):
+            no_go.add(int(part))
+        elif part:
+            sys.exit("--no-go: use inside and/or side numbers 0,1,2, e.g. --no-go inside,1")
+    detector = CrossingDetector()
+    tripwire = Tripwire(no_go, start_inside=args.start_inside)
+    cross_times = [[] for _ in SIDES]       # Smoothed ratios for the crossings panel
+    cross_values = [[] for _ in SIDES]
+    cross_marks = []                        # (time, side, direction) for the panel
+    region_key = [None]     # Set by keys 'i' / 'o' (a list, so the key handler can change it)
 
     next_step = None        # End time of the next 200 ms step to score
     first_time = None
@@ -782,13 +1074,19 @@ def run(args, items, stop, title):
 
     plt.ion()
     combined = args.directions == "combined"
-    fig, axes, direction_lines, combined_lines, side_lines, presence_lines, heat = \
-        setup_figure(heat_name, title, combined)
+    fig, axes, direction_lines, combined_lines, side_lines, cross_lines, heat, (map_ax, info_ax) = \
+        setup_figure(heat_name, title, combined, with_map=not args.no_map)
+    zone_map = ZoneMap(map_ax, info_ax) if map_ax is not None else None
     shades = []
+    cross_artists = []      # Crossing markers in the crossings panel
 
+    # Keys in the plot window: 'i' = the person is inside the triangle now,
+    # 'o' = outside now (to correct a missed or extra crossing).
     def on_key(event):
-        if event.key == "e":
-            relearn[0] = True
+        if event.key == "i":
+            region_key[0] = "inside"
+        elif event.key == "o":
+            region_key[0] = "outside"
 
     fig.canvas.mpl_connect("key_press_event", on_key)
 
@@ -812,18 +1110,21 @@ def run(args, items, stop, title):
                 if first_time is None:
                     first_time = t
                     next_step = (int(t / STEP_S) + 1) * STEP_S
-                    next_presence = t + PRESENCE_AVG_S
                 packet_times[link].append(t)
                 packet_shapes[link].append(shape)
+                last_packet[link] = t
                 if not args.background and t < first_time + args.baseline:
                     baseline_rows.append((t, link, amp))
+                elif baseline_done and link not in thresholds:
+                    if late_start is None:
+                        late_start = t
+                    late_rows.append((t, link, amp))
                 quality_count[link] += 1
                 quality_levels[link].append(float(np.median(amp)))
                 quality_peak[link] = max(quality_peak[link], float(amp.max()))
                 quality_shapes[link].append(shape)
-                if link == heat_link:
-                    heat_times.append(t)
-                    heat_rows.append(20 * np.log10(np.maximum(shape, 1e-3)))
+                heat_times[link].append(t)
+                heat_rows[link].append(20 * np.log10(np.maximum(shape, 1e-3)))
                 newest = t if newest is None else max(newest, t)
 
             # Link quality report. The int8 rounding noise is about 0.3 / level,
@@ -857,12 +1158,44 @@ def run(args, items, stop, title):
             if not baseline_done and newest is not None and newest >= first_time + args.baseline:
                 thresholds = thresholds_from_rows(baseline_rows, args.reference, args.margin)
                 side_thresholds = side_thresholds_from_rows(baseline_rows, args.reference, args.margin)
-                empty_room = empty_room_from_rows(baseline_rows)
                 report_noise(baseline_rows, f"the first {args.baseline:.0f} s")
                 baseline_rows = []
                 baseline_done = True
                 print(f"Thresholds from the first {args.baseline:.0f} s: {len(thresholds)}/6 directions, "
                       f"{len(side_thresholds)}/3 sides", flush=True)
+
+            # Late thresholds for directions that were missing (an ESP that
+            # came later). Keep the room calm for --baseline seconds then too.
+            if late_start is not None and newest >= late_start + args.baseline:
+                new_thresholds = thresholds_from_rows(late_rows, args.reference, args.margin)
+                new_sides = side_thresholds_from_rows(late_rows, args.reference, args.margin)
+                for link, value in new_thresholds.items():
+                    thresholds.setdefault(link, value)
+                for side, value in new_sides.items():
+                    side_thresholds.setdefault(side, value)
+                print(f"Late thresholds (ESP joined after the start): {len(new_thresholds)} directions, "
+                      f"{len(new_sides)} sides. Now {len(thresholds)}/6 directions, "
+                      f"{len(side_thresholds)}/3 sides", flush=True)
+                late_rows = []
+                late_start = None
+
+            # Lost links, sides and ESPs (only once every ESP had a chance).
+            if newest is not None and newest - first_time > LOST_AFTER_S:
+                lost_links = set()
+                for link in links:
+                    if last_packet[link] is None or newest - last_packet[link] > LOST_AFTER_S:
+                        lost_links.add(link)
+                for s, side in enumerate(SIDES):
+                    lost_sides[s] = all(PAIRS.index(pair) in lost_links for pair in side)
+                now_lost = lost_nodes_from(lost_links)
+                for node in now_lost:
+                    if node not in lost_nodes:
+                        print(f"{ROLES[node]} lost (no packets for {LOST_AFTER_S:.0f} s). "
+                              "Its sides are off, the rest keeps working.", flush=True)
+                for node in lost_nodes:
+                    if node not in now_lost:
+                        print(f"{ROLES[node]} is back.", flush=True)
+                lost_nodes = now_lost
 
             # 3. Score finished 200 ms steps, oldest first.
             while newest is not None and next_step + CLOSE_DELAY_S <= newest:
@@ -911,17 +1244,28 @@ def run(args, items, stop, title):
                         combined_values[s].extend(100 * v for v in pair_values)
 
                 # Particle filter per side, then hysteresis.
-                for s, (side, side_filter) in enumerate(zip(SIDES, filters)):
-                    if combined:
+                for s, side in enumerate(SIDES):
+                    a = ratios.get(PAIRS.index(side[0]))
+                    b = ratios.get(PAIRS.index(side[1]))
+                    if combined and s in combined_ratios:
                         # One combined ratio: given to the filter for both inputs.
-                        a = combined_ratios.get(s)
+                        a = combined_ratios[s]
                         b = a
-                        ready = bool(side_thresholds)
+                    elif a is None:
+                        # Only one direction left (the other one lost or not
+                        # learned yet): use it for both inputs.
+                        a = b
+                    elif b is None:
+                        b = a
+
+                    if lost_sides[s]:
+                        # Nothing arrives on this side: no motion, and start
+                        # the filter fresh when the side comes back.
+                        filters[s] = SideFilter(seed=s)
+                        motion[s] = False
+                        p = None
                     else:
-                        a = ratios.get(PAIRS.index(side[0]))
-                        b = ratios.get(PAIRS.index(side[1]))
-                        ready = bool(thresholds)
-                    p = side_filter.step(a, b) if ready else None
+                        p = filters[s].step(a, b)
                     if p is not None:
                         if not motion[s] and p > SideFilter.THRESHOLD:
                             motion[s] = True
@@ -929,106 +1273,42 @@ def run(args, items, stop, title):
                             motion[s] = False
                     side_ratios = [r for r in (a, b) if r is not None]
                     last_ratios[s] = float(np.mean(side_ratios)) if side_ratios else np.nan
+                    last_prob[s] = np.nan if p is None else p
                     prob_times[s].append(next_step - STEP_S / 2)
                     prob_values[s].append(np.nan if p is None else p)
                     motion_values[s].append(motion[s])
+
+                # Line crossings: one detector for the whole triangle (one person).
+                side_values = []
+                for s in range(len(SIDES)):
+                    side_values.append(np.nan if lost_sides[s] else last_ratios[s])
+                crossing = detector.step(next_step, side_values)
+                for s in range(len(SIDES)):
+                    cross_times[s].append(next_step - STEP_S / 2)
+                    cross_values[s].append(detector.smoothed[s])
+                if crossing is not None:
+                    cross_time, side, peak, second = crossing
+                    direction = tripwire.cross(cross_time, side)
+                    cross_marks.append((cross_time, side, direction))
+                    print(f"{cross_time - first_time:7.1f} s  crossed {side_name(SIDES[side])} "
+                          f"({'into' if direction == 'in' else 'out of'} the triangle; "
+                          f"peak {peak:.1f}x, next side {second:.1f}x)  ->  "
+                          f"{REGION_NAMES[tripwire.region]}", flush=True)
+                    if tripwire.alarm():
+                        print("          ALARM: no-go area", flush=True)
 
                 # Forget packets no score needs any more.
                 for link in links:
                     drop_older(packet_times[link], packet_shapes[link], next_step - keep_s)
                 next_step += STEP_S
 
-            # 4. Key 'e': the room is empty now, re-learn it from the last seconds.
-            if relearn[0] and newest is not None:
-                relearn[0] = False
-                learned = empty_room_from_recent(packet_times, packet_shapes, newest)
-                empty_room.update(learned)
-                presence_sum = [0.0] * len(SIDES)
-                present = [False] * len(SIDES)
-                calm_values = [[] for _ in SIDES]
-                print(f"Empty room re-learned from the last {RELEARN_S:.0f} s: {len(learned)}/6 directions",
-                      flush=True)
+            # Keys 'i' / 'o': manual correction of where the person is.
+            if region_key[0] is not None:
+                tripwire.set_region(region_key[0])
+                print(f"Set by hand: person {REGION_NAMES[tripwire.region]}", flush=True)
+                region_key[0] = None
 
-            # 5. Presence steps (once a second), oldest first.
-            while empty_room and newest is not None and next_presence + CLOSE_DELAY_S <= newest:
-                # Deviation of each direction's 12 s average from the empty
-                # room, in calm spreads (0 = like the empty room).
-                deviation = {}
-                for link in links:
-                    if link not in empty_room or not packet_times[link]:
-                        continue
-                    times = np.array(packet_times[link])
-                    shapes = np.stack(packet_shapes[link])
-                    average = average_shape(times, shapes, next_presence)
-                    if average is None:
-                        continue
-                    reference, level, spread = empty_room[link]
-                    deviation[link] = (np.mean(np.abs(average - reference)) - level) / spread
-
-                    # Slow drift: move the reference towards the data, at most
-                    # args.slew per subcarrier per second, and not while
-                    # something moves.
-                    if not any(motion):
-                        limit = args.slew * PRESENCE_STEP_S
-                        empty_room[link][0] = reference + np.clip(average - reference, -limit, limit)
-
-                for s, side in enumerate(SIDES):
-                    values = [deviation[PAIRS.index(pair)] for pair in side if PAIRS.index(pair) in deviation]
-                    x = float(np.mean(values)) if values else np.nan
-                    if np.isfinite(x):
-                        # CUSUM: add what exceeds the allowance (capped), keep within 0..max.
-                        presence_sum[s] += min(x, PRESENCE_CAP) - PRESENCE_ALLOWANCE
-                        presence_sum[s] = min(max(presence_sum[s], 0.0), PRESENCE_MAX)
-                        if not present[s] and presence_sum[s] >= PRESENCE_ON:
-                            present[s] = True
-                        elif present[s] and presence_sum[s] < PRESENCE_OFF:
-                            present[s] = False
-                    last_presence[s] = x
-                    presence_times[s].append(next_presence)
-                    presence_values[s].append(x)
-
-                zone = presence_zone(present, last_presence)
-                next_presence += PRESENCE_STEP_S
-
-                # Automatic empty-room refresh (--auto-empty): after
-                # args.auto_empty seconds without motion, with every side's
-                # deviation steady, the room is probably empty (or someone sits
-                # very still - which is why the reference only moves half way).
-                if args.auto_empty > 0:
-                    if any(motion):
-                        calm_values = [[] for _ in SIDES]
-                    else:
-                        # Keep only the last args.auto_empty seconds (sliding window).
-                        keep = int(args.auto_empty / PRESENCE_STEP_S)
-                        for s in range(len(SIDES)):
-                            if np.isfinite(last_presence[s]):
-                                calm_values[s].append(last_presence[s])
-                            calm_values[s] = calm_values[s][-keep:]
-
-                    calm_seconds = max(len(v) for v in calm_values) * PRESENCE_STEP_S
-                    if calm_seconds >= args.auto_empty:
-                        steady = True
-                        for values in calm_values:
-                            if len(values) >= 2:
-                                variation = np.percentile(values, 95) - np.percentile(values, 5)
-                                if variation > AUTO_STEADY:
-                                    steady = False
-
-                        # Not steady: wait, the window slides on by one step.
-                        if steady:
-                            learned = empty_room_from_recent(packet_times, packet_shapes, newest)
-                            for link, new_empty in learned.items():
-                                if link in empty_room:
-                                    old_reference = empty_room[link][0]
-                                    empty_room[link][0] = old_reference + AUTO_BLEND * (new_empty[0] - old_reference)
-                                else:
-                                    empty_room[link] = new_empty
-                            print(f"Auto: {args.auto_empty:.0f} s calm and steady, empty room moved "
-                                  f"{AUTO_BLEND:.0%} towards the last {RELEARN_S:.0f} s "
-                                  f"({len(learned)}/6 directions)", flush=True)
-                            calm_values = [[] for _ in SIDES]
-
-            # 6. Draw the last `window` seconds.
+            # 4. Draw the last `window` seconds.
             if newest is not None:
                 start = newest - args.window
 
@@ -1062,23 +1342,48 @@ def run(args, items, stop, title):
                                                       transform=ax.get_xaxis_transform(),
                                                       color=MOTION_SHADE, zorder=0, linewidth=0))
 
-                if heat_times:
-                    h_t = np.array(heat_times)
+                # Heatmap: the chosen direction, or another one while it is lost.
+                wanted = heat_link
+                if heat_link in lost_links:
+                    alive = [link for link in links if link not in lost_links]
+                    if alive:
+                        wanted = alive[0]
+                if wanted != shown_heat_link:
+                    shown_heat_link = wanted
+                    tx, rx = PAIRS[wanted]
+                    note = "" if wanted == heat_link else "   (chosen one lost)"
+                    heat.axes.set_title(f"{ROLES[tx]} → {ROLES[rx]}: amplitude per subcarrier{note}",
+                                        loc="left", color=TEXT, fontsize=10)
+                if heat_times[shown_heat_link]:
+                    h_t = np.array(heat_times[shown_heat_link])
                     keep = h_t >= start
                     if keep.any():
-                        matrix = binned_median_rows(h_t[keep], np.array(heat_rows)[keep],
-                                                    start, newest, STEP_S)
+                        matrix, first_edge, last_edge = binned_median_rows(
+                            h_t[keep], np.array(heat_rows[shown_heat_link])[keep], start, newest, STEP_S)
                         heat.set_data(matrix.T)
-                        heat.set_extent((-args.window, 0, -0.5, 50.5))
+                        heat.set_extent((first_edge - newest, last_edge - newest, -0.5, 50.5))
 
-                # Presence panel: scale at least 0..20, more if a line goes higher.
-                top = 20.0
-                for s, line in enumerate(presence_lines):
-                    y = np.array(presence_values[s])
-                    line.set_data(np.array(presence_times[s]) - newest, y)
+                # Crossings panel: smoothed ratios, scale at least 0..4, and a
+                # marker with the line's name at every counted crossing.
+                top = 4.0
+                for s, line in enumerate(cross_lines):
+                    y = np.array(cross_values[s])
+                    line.set_data(np.array(cross_times[s]) - newest, y)
                     if len(y) and np.isfinite(y).any():
                         top = max(top, float(np.nanmax(y)) * 1.1)
                 axes[4].set_ylim(0, top)
+                for artist in cross_artists:
+                    artist.remove()
+                cross_artists = []
+                for cross_time, side, direction in cross_marks:
+                    if cross_time < start:
+                        continue
+                    x = cross_time - newest
+                    cross_artists.append(axes[4].axvline(x, color=SIDE_COLORS[side], linewidth=1.5))
+                    label = f"{side_name(SIDES[side])} {'in' if direction == 'in' else 'out'}"
+                    cross_artists.append(axes[4].text(x, 0.03, " " + label, rotation=90, va="bottom",
+                                                      ha="left", fontsize=8, color=TEXT,
+                                                      transform=axes[4].get_xaxis_transform()))
 
                 axes[0].set_xlim(-args.window, 0)
 
@@ -1098,25 +1403,38 @@ def run(args, items, stop, title):
                             status = "MOTION"
                     else:
                         status = "calm"
-                if baseline_done and empty_room:
-                    status += f"   ·   presence: {zone}"
+                if baseline_done:
+                    status += f"   ·   person: {REGION_NAMES[tripwire.region]}"
+                    if tripwire.alarm():
+                        status = "ALARM (no-go area)   ·   " + status
+                if lost_nodes:
+                    status += "   ·   LOST: " + ", ".join(ROLES[n] for n in lost_nodes)
                 fig.suptitle(f"{status}   ·   newest packet {newest:.1f} s (HOST clock)   ·   "
                              f"dropped on ESP32: {dropped}   ·   probes: {probes}",
                              x=0.01, ha="left", color=TEXT, fontsize=11)
 
-                # 7. Forget plot data older than the window.
+                # Zone map.
+                if zone_map is not None:
+                    learning_left = None if baseline_done else left
+                    zone_map.update(motion, last_prob, lost_sides, lost_nodes, tripwire, newest,
+                                    learning_left)
+
+                # 5. Forget plot data older than the window.
                 limit = start - 1
                 for link in links:
                     drop_older(change_times[link], change_values[link], limit)
                 for s in range(len(SIDES)):
                     drop_older(combined_times[s], combined_values[s], limit)
-                drop_older(heat_times, heat_rows, limit)
+                for link in links:
+                    drop_older(heat_times[link], heat_rows[link], limit)
                 for s in range(len(SIDES)):
                     while prob_times[s] and prob_times[s][0] < limit:
                         prob_times[s].pop(0)
                         prob_values[s].pop(0)
                         motion_values[s].pop(0)
-                    drop_older(presence_times[s], presence_values[s], limit)
+                    drop_older(cross_times[s], cross_values[s], limit)
+                while cross_marks and cross_marks[0][0] < limit:
+                    cross_marks.pop(0)
 
             plt.pause(REFRESH_S)
     except KeyboardInterrupt:
@@ -1153,15 +1471,14 @@ def main():
         p.add_argument("--directions", choices=("combined", "separate"), default="combined",
                        help="Motion: combine A->B and B->A packet by packet before scoring "
                             "(default), or score each direction alone (the old way)")
-        p.add_argument("--auto-empty", type=float, default=0.0, metavar="SECONDS",
-                       help="Presence: after this many seconds without motion and with steady "
-                            "deviations, move the empty room half way to the current room "
-                            "(e.g. 300; default 0 = off)")
-        p.add_argument("--slew", type=float, default=0.0002,
-                       help="Presence: how fast the empty-room reference follows slow drift, per "
-                            "subcarrier per second (default 0.0002 = 0.02 %%/s). Larger forgets "
-                            "a moved chair sooner, but also a person standing still")
+        p.add_argument("--no-go", default="inside",
+                       help="Areas that raise the alarm: inside (the triangle) and/or side numbers "
+                            "0 (HOST-NODE_1), 1 (NODE_1-NODE_2), 2 (HOST-NODE_2) for the area beyond "
+                            "that line, e.g. --no-go inside,1 (default inside)")
+        p.add_argument("--start-inside", action="store_true",
+                       help="The person starts inside the triangle (default: outside)")
         p.add_argument("--window", type=float, default=30.0, help="Seconds shown (default 30)")
+        p.add_argument("--no-map", action="store_true", help="Plots only, without the zone map")
         p.add_argument("--heatmap", default="1,2", help="Direction for the heatmap, tx,rx (default 1,2)")
     args = parser.parse_args()
 
